@@ -79,12 +79,25 @@ pub async fn sign_in(api: Arc<Api>) -> ApiResult {
     let code = tokio::time::timeout(WAIT, wait_for_code(&listener, &state))
         .await
         .map_err(|_| ApiError::msg(crate::t!("google.timeout")))??;
-    api.call(&Req::post("/auth/google").with(json!({
+    let trade = Req::post("/auth/google").with(json!({
         "code": code,
         "verifier": verifier,
         "redirectUri": redirect,
-    })))
-    .await
+    }));
+    // The code arrives while the browser is in front, and a phone gives an
+    // app in the background no network (not even DNS) until it is back in
+    // front: tried again every second meanwhile. Only while the server could
+    // not be reached at all, so the code never left and is still good.
+    let mut tries = 0;
+    loop {
+        match api.call(&trade).await {
+            Err(e) if e.message.starts_with(crate::net::UNREACHABLE) && tries < 45 => {
+                tries += 1;
+                tokio::time::sleep(Duration::from_secs(1)).await;
+            }
+            other => return other,
+        }
+    }
 }
 
 /// Google's page for this sign-in.
@@ -231,9 +244,26 @@ fn page(title: &str, text: &str) -> String {
          color:#e9eaf2;font:16px/1.5 'Segoe UI',system-ui,sans-serif}}\
          main{{max-width:420px;padding:32px;border-radius:14px;background:#191a24;\
          text-align:center}}h1{{margin:0 0 8px;font-size:22px}}p{{margin:0;color:#a3a6b8}}\
-         </style></head><body><main><h1>{}</h1><p>{}</p></main></body></html>",
+         a{{display:inline-block;margin-top:24px;padding:14px 28px;border-radius:999px;\
+         background:#5865f2;color:#fff;text-decoration:none;font-weight:600}}\
+         </style></head><body><main><h1>{}</h1><p>{}</p>{}</main></body></html>",
         escape(title),
-        escape(text)
+        escape(text),
+        back_to_app(&escape)
+    )
+}
+
+/// On the phone the browser is in front at the end: a button (and a try on
+/// its own) that brings the app back, through the address MainActivity
+/// answers to (babutela://, in the manifest).
+fn back_to_app(escape: &dyn Fn(&str) -> String) -> String {
+    if !cfg!(target_os = "android") {
+        return String::new();
+    }
+    const APP: &str = "intent://entrar#Intent;scheme=babutela;package=com.babutela.app;end";
+    format!(
+        "<a href=\"{APP}\">{}</a><script>location.href=\"{APP}\";</script>",
+        escape(crate::t!("google.back_to_app"))
     )
 }
 

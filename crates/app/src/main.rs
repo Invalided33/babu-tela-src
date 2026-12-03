@@ -3,8 +3,8 @@
 //! interface, the calls and everything around them are Rust.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-#[cfg(not(windows))]
-compile_error!("O app do Babu Tela é só para Windows.");
+#[cfg(not(any(windows, target_os = "android")))]
+compile_error!("O app do Babu Tela é para Windows e Android.");
 
 /// The argument a copy opened by the app itself gets (Core::restart): the
 /// process id of the copy before it, which it waits for.
@@ -18,6 +18,8 @@ macro_rules! logln {
     };
 }
 
+#[cfg(target_os = "android")]
+mod android;
 mod clip;
 mod core;
 mod devices;
@@ -25,6 +27,7 @@ mod direct;
 mod e2e;
 mod emoji;
 mod emoji_font;
+mod filename;
 mod gateway;
 mod giphy;
 mod google;
@@ -37,6 +40,7 @@ mod media;
 mod model;
 mod music;
 mod net;
+#[cfg_attr(target_os = "android", path = "android/notify.rs")]
 mod notify;
 mod pictures;
 mod prefs;
@@ -47,10 +51,13 @@ mod smoke;
 mod sounds;
 mod theme;
 mod tor;
+#[cfg_attr(target_os = "android", path = "android/tray.rs")]
 mod tray;
 mod ui;
+#[cfg_attr(target_os = "android", path = "android/update.rs")]
 mod update;
 mod voice;
+#[cfg_attr(target_os = "android", path = "android/winsys.rs")]
 mod winsys;
 
 use std::sync::Arc;
@@ -138,6 +145,12 @@ impl eframe::App for App {
     /// tray, so messages, notifications and calls carry on.
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.cap.wait(self.core.shell.hwnd());
+        #[cfg(target_os = "android")]
+        // (Without a window the pass is one with made-up input, which says
+        // focused: the app is in the background.)
+        android::set_front(ctx.input(|i| i.focused) && android::has_window());
+        // (In the background on Android, with no window, this still runs once
+        // a second: vendor/eframe.)
         self.core.pump();
         // Something asked for the window (a click on a notification, the
         // tray) while it was still on its way to the tray: it stays.
@@ -201,6 +214,16 @@ impl eframe::App for App {
         let started = std::time::Instant::now();
         ui::draw(ui, &mut self.core);
         self.core.frame_done();
+        // egui-winit has no clipboard on Android: a copy goes through the
+        // activity.
+        #[cfg(target_os = "android")]
+        ui.ctx().output(|o| {
+            for c in &o.commands {
+                if let egui::OutputCommand::CopyText(t) = c {
+                    android::set_clipboard_text(t);
+                }
+            }
+        });
         if probe::on() {
             // How long drawing took, and how far apart the frames are (a
             // frame may take more than one pass).
@@ -236,6 +259,8 @@ impl eframe::App for App {
     /// own pointing and typing (`click:` and the like) goes in here too,
     /// ahead of the clipboard's keys, so a test's Ctrl+V goes the same way.
     fn raw_input_hook(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput) {
+        #[cfg(target_os = "android")]
+        android::typed(&mut raw.events);
         if let Some(smoke) = &mut self.smoke {
             if probe::on() {
                 raw.events.retain(|e| {
@@ -258,6 +283,7 @@ impl eframe::App for App {
     }
 }
 
+#[cfg(windows)]
 fn window_icon() -> Option<egui::IconData> {
     let (rgba, w, h) = tray::APP_RGBA.as_ref()?;
     let side = 64;
@@ -294,7 +320,7 @@ fn wgpu_options() -> eframe::egui_wgpu::WgpuConfiguration {
         MemoryHints::MemoryUsage
     };
     let mut setup = WgpuSetupCreateNew::without_display_handle();
-    if Backends::from_env().is_none() && has_d3d12_gpu() {
+    if cfg!(windows) && Backends::from_env().is_none() && has_d3d12_gpu() {
         setup.instance_descriptor.backends = Backends::DX12;
     }
     let base = setup.device_descriptor.clone();
@@ -356,7 +382,28 @@ fn has_d3d12_gpu() -> bool {
     found
 }
 
+/// What Android hands the app as it starts (android-activity); nothing on
+/// Windows.
+#[cfg(target_os = "android")]
+type AndroidApp = android_activity::AndroidApp;
+#[cfg(not(target_os = "android"))]
+type AndroidApp = std::convert::Infallible;
+
+#[cfg(not(target_os = "android"))]
 fn main() {
+    run(None);
+}
+
+/// Where Android starts the app: the activity's native side (GameActivity)
+/// calls this on a thread of its own.
+#[cfg(target_os = "android")]
+#[unsafe(no_mangle)]
+fn android_main(app: AndroidApp) {
+    android::init(&app);
+    run(Some(app));
+}
+
+fn run(android_app: Option<AndroidApp>) {
     let _ = probe::STARTED.set(std::time::Instant::now());
     net::install_crypto_provider();
     let shell = Arc::new(Shell::new());
@@ -446,6 +493,7 @@ fn main() {
     // what it goes back to when un-maximized. A test run keeps that fixed
     // size, so its pictures and measurements stay comparable from one PC to
     // another.
+    #[cfg_attr(not(windows), allow(unused_mut))]
     let mut viewport = egui::ViewportBuilder::default()
         .with_title(NAME)
         .with_app_id("com.prosa.app")
@@ -454,9 +502,12 @@ fn main() {
         .with_decorations(false)
         .with_drag_and_drop(true)
         .with_visible(!hidden);
+    #[cfg(windows)]
     if let Some(icon) = window_icon() {
         viewport = viewport.with_icon(Arc::new(icon));
     }
+    #[cfg(not(target_os = "android"))]
+    let _ = android_app;
     let options = eframe::NativeOptions {
         viewport,
         centered: true,
@@ -466,6 +517,8 @@ fn main() {
         // egui-winit's own pastes only text, and a Ctrl+V of files copied
         // in Explorer never even reached the app.
         clipboard_shortcuts: false,
+        #[cfg(target_os = "android")]
+        android_app,
         ..Default::default()
     };
     // Every call to the server runs on `rt`, which lives for as long as the
@@ -476,6 +529,8 @@ fn main() {
         options,
         Box::new(move |cc| {
             egui_extras::install_image_loaders(&cc.egui_ctx);
+            #[cfg(target_os = "android")]
+            android::setup_keyboard(&cc.egui_ctx);
             theme::apply(&cc.egui_ctx);
             use raw_window_handle::{HasWindowHandle, RawWindowHandle};
             if let Ok(h) = cc.window_handle()

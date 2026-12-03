@@ -20,6 +20,7 @@ mod google;
 mod http;
 mod ice;
 mod model;
+mod push;
 mod router;
 mod routes;
 mod state;
@@ -163,6 +164,9 @@ impl DurableObject for Hub {
         if let Some(at) = wake {
             self.wake_at(at).await;
         }
+        // A message sent through the gateway: its push notifications.
+        let push = std::mem::take(&mut self.st.borrow_mut().push);
+        push::send(self, push).await;
         Ok(())
     }
 

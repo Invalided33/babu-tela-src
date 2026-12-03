@@ -112,6 +112,9 @@ pub const ROUTES: &[(&str, &str, bool, Handler)] = &[
     // accounts: signing in is Google's (google.rs; its POST is in router.rs)
     ("GET", "/api/auth/google", false, crate::google::config),
     ("POST", "/api/logout", true, logout),
+    // where Firebase reaches the phone app of this session (push.rs)
+    ("PUT", "/api/push", true, crate::push::register),
+    ("DELETE", "/api/push", true, crate::push::unregister),
     ("DELETE", "/api/me", true, delete_account),
     ("PATCH", "/api/me", true, update_me),
     // what the apps from before passwords went away still call
@@ -1478,6 +1481,10 @@ pub(crate) fn send_message(st: &mut State, q: &mut Req) -> ApiResult {
     for name in &stored {
         st.db
             .run("UPDATE uploads SET used = 1 WHERE name = ?", params![name])?;
+    }
+    // Phones with the app closed hear of it through Firebase (push.rs).
+    if c.str("type") == "dm" {
+        let _ = st.push_message(c.int("id"), q.uid, !raw.is_empty());
     }
     Ok(m)
 }

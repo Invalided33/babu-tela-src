@@ -671,7 +671,12 @@ fn composer(
                 send = ui.input(|i| i.key_pressed(Key::Enter) && !i.modifiers.shift);
             }
             if row.attach.as_ref().is_some_and(Response::clicked) {
-                acts.later(|c| c.pick_files(Pick::Attach));
+                if super::mobile::on() {
+                    // The phone asks first: a photo, the camera or a file.
+                    super::mobile::set_attach_sheet(ui.ctx(), true);
+                } else {
+                    acts.later(|c| c.pick_files(Pick::Attach));
+                }
             }
             if let Some(button) = row.sticker.as_ref().filter(|b| b.clicked()) {
                 let anchor = button.rect;

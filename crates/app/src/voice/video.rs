@@ -27,6 +27,7 @@ use openh264::encoder::{
 };
 use openh264::formats::YUVBuffer;
 use tokio::sync::mpsc::UnboundedSender;
+#[cfg(windows)]
 use windows::Win32::Graphics::Direct3D11::ID3D11Texture2D;
 
 use super::plan::{Codec, Copies, Layer, Spec};
@@ -317,7 +318,11 @@ impl VideoShared {
     }
 
     /// A picture that stays on the card (interop.rs).
+    #[cfg_attr(target_os = "android", allow(unreachable_code, unused_variables))]
     pub fn put_gpu(&self, uid: i64, frame: super::interop::Frame) {
+        #[cfg(target_os = "android")]
+        match frame {}
+        #[cfg(windows)]
         self.count_seen(uid, frame.ring.size);
         // What came the other way before is stale now.
         self.frames
@@ -489,7 +494,8 @@ impl Slot {
 /// Video going out; dropping it stops the capture and the encoder.
 pub struct Sending {
     slot: Arc<Slot>,
-    screen: Option<windows_capture::capture::CaptureControl<Screen, BoxError>>,
+    #[cfg_attr(not(windows), allow(dead_code))]
+    screen: Option<ScreenCapture>,
     /// Measuring: the screen through Desktop Duplication instead.
     _dxgi: Option<super::dxgi::Duplication>,
     /// The screen captured and encoded on the graphics card (hw.rs).
@@ -534,13 +540,21 @@ impl Drop for Sending {
     fn drop(&mut self) {
         self.slot.stop.store(true, Ordering::Relaxed);
         self.slot.ready.notify_all();
+        #[cfg(windows)]
         if let Some(control) = self.screen.take() {
             let _ = control.stop();
         }
     }
 }
 
+#[cfg(windows)]
 type BoxError = Box<dyn std::error::Error + Send + Sync>;
+
+/// A screen or window being captured (Graphics Capture); none on Android.
+#[cfg(windows)]
+type ScreenCapture = windows_capture::capture::CaptureControl<Screen, BoxError>;
+#[cfg(not(windows))]
+type ScreenCapture = std::convert::Infallible;
 
 /// Starts capturing `source` and making the copies `control` asks for.
 /// Pictures go to `out`; a small view of what is being sent shows as `me`
@@ -624,7 +638,17 @@ fn start_cpu(again: Again) -> Result<Sending, String> {
     // The capture runs at the big copy's size and rate; the small one is
     // made from the same pictures.
     let spec = copies.high;
+    #[allow(unused_mut)]
     let mut dxgi = None;
+    #[cfg(not(windows))]
+    let screen: Option<ScreenCapture> = match source {
+        Source::Camera => {
+            start_camera(slot.clone(), spec)?;
+            None
+        }
+        _ => return Err("o celular ainda não compartilha a tela".into()),
+    };
+    #[cfg(windows)]
     let screen = match source {
         Source::Camera => {
             start_camera(slot.clone(), spec)?;
@@ -667,6 +691,7 @@ fn start_cpu(again: Again) -> Result<Sending, String> {
 
 // ------------------------------------------------ the screen
 
+#[cfg(windows)]
 struct Screen {
     slot: Arc<Slot>,
     /// The CPU-readable copy of the picture and its size, kept from one
@@ -675,6 +700,7 @@ struct Screen {
     staging: Option<(ID3D11Texture2D, u32, u32)>,
 }
 
+#[cfg(windows)]
 impl windows_capture::capture::GraphicsCaptureApiHandler for Screen {
     type Flags = Arc<Slot>;
     type Error = BoxError;
@@ -729,6 +755,7 @@ impl windows_capture::capture::GraphicsCaptureApiHandler for Screen {
 /// Copies a captured picture (BGRA, the capture's format) into `data`, row
 /// by row without the padding, through the staging texture in `staging`
 /// (made again only when the size changes).
+#[cfg(windows)]
 fn read_frame(
     frame: &windows_capture::frame::Frame,
     staging: &mut Option<(ID3D11Texture2D, u32, u32)>,
@@ -796,6 +823,7 @@ fn read_frame(
 }
 
 /// Captures a screen or a window (`item`) with Windows Graphics Capture.
+#[cfg(windows)]
 fn start_screen<T>(
     item: T,
     slot: Arc<Slot>,
@@ -847,6 +875,13 @@ where
 
 // ------------------------------------------------ the camera
 
+/// The phone's camera (Camera2 through the NDK) is the next step.
+#[cfg(not(windows))]
+fn start_camera(_slot: Arc<Slot>, _spec: Spec) -> Result<(), String> {
+    Err("a câmera do celular ainda não está pronta".into())
+}
+
+#[cfg(windows)]
 fn start_camera(slot: Arc<Slot>, spec: Spec) -> Result<(), String> {
     use nokhwa::Camera;
     use nokhwa::pixel_format::RgbFormat;

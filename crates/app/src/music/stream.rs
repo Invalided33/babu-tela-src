@@ -53,7 +53,7 @@ pub struct Pcm {
 }
 
 fn client() -> Result<reqwest::Client, String> {
-    reqwest::Client::builder()
+    crate::net::client_builder()
         .connect_timeout(CONNECT)
         .read_timeout(STALL)
         .build()

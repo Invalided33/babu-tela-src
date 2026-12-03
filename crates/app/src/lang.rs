@@ -102,8 +102,8 @@ impl Catalog {
     fn get() -> &'static Catalog {
         static CATALOG: OnceLock<Catalog> = OnceLock::new();
         CATALOG.get_or_init(|| Catalog {
-            pt: parse(include_str!("../assets/lang/pt.json")),
-            en: parse(include_str!("../assets/lang/en.json")),
+            pt: parse(include_str!("../assets/lang/pt.json"), true),
+            en: parse(include_str!("../assets/lang/en.json"), false),
         })
     }
 
@@ -115,11 +115,67 @@ impl Catalog {
     }
 }
 
-fn parse(text: &str) -> HashMap<String, String> {
-    serde_json::from_str(text).unwrap_or_else(|e| {
+fn parse(text: &str, portuguese: bool) -> HashMap<String, String> {
+    let map: HashMap<String, String> = serde_json::from_str(text).unwrap_or_else(|e| {
         crate::logln!("idioma: catálogo inválido: {e}");
         HashMap::new()
-    })
+    });
+    #[cfg(target_os = "android")]
+    let map = map
+        .into_iter()
+        .map(|(k, v)| {
+            let v = on_phone(&v, portuguese);
+            (k, v)
+        })
+        .collect();
+    #[cfg(not(target_os = "android"))]
+    let _ = portuguese;
+    map
+}
+
+/// The texts speak of "this PC": on the phone, the device. The whole word
+/// only (PowerPoint stays), and the same gender in Portuguese ("este PC",
+/// "este aparelho").
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+fn on_phone(text: &str, portuguese: bool) -> String {
+    let (one, many) = if portuguese {
+        ("aparelho", "aparelhos")
+    } else {
+        ("device", "devices")
+    };
+    let mut out = String::with_capacity(text.len() + 16);
+    let mut rest = text;
+    while let Some(at) = rest.find("PC") {
+        let before = rest[..at].chars().next_back();
+        let after_pc = &rest[at + 2..];
+        let plural = after_pc.starts_with('s');
+        let after = if plural { &after_pc[1..] } else { after_pc };
+        let word_start = before.is_none_or(|c| !c.is_alphanumeric());
+        let word_end = after.chars().next().is_none_or(|c| !c.is_alphanumeric());
+        out.push_str(&rest[..at]);
+        if word_start && word_end {
+            out.push_str(if plural { many } else { one });
+            rest = after;
+        } else {
+            out.push_str("PC");
+            rest = after_pc;
+        }
+    }
+    out.push_str(rest);
+    // "Windows" (its default device, its start-up) is the phone itself here.
+    let mut done = String::with_capacity(out.len());
+    let mut rest = out.as_str();
+    while let Some(at) = rest.find("Windows") {
+        let before = rest[..at].chars().next_back();
+        let after = &rest[at + 7..];
+        let whole = before.is_none_or(|c| !c.is_alphanumeric())
+            && after.chars().next().is_none_or(|c| !c.is_alphanumeric());
+        done.push_str(&rest[..at]);
+        done.push_str(if whole { one } else { "Windows" });
+        rest = after;
+    }
+    done.push_str(rest);
+    done
 }
 
 /// The string for `key` in the current language, or Portuguese if the
@@ -167,9 +223,25 @@ mod tests {
 
     fn catalogs() -> (HashMap<String, String>, HashMap<String, String>) {
         (
-            parse(include_str!("../assets/lang/pt.json")),
-            parse(include_str!("../assets/lang/en.json")),
+            parse(include_str!("../assets/lang/pt.json"), true),
+            parse(include_str!("../assets/lang/en.json"), false),
         )
+    }
+
+    #[test]
+    fn the_phone_says_device_where_the_pc_says_pc() {
+        assert_eq!(
+            on_phone("Este PC ainda não tem as chaves; só os seus PCs.", true),
+            "Este aparelho ainda não tem as chaves; só os seus aparelhos."
+        );
+        assert_eq!(on_phone("from {who}'s PC…", false), "from {who}'s device…");
+        // Not inside another word.
+        assert_eq!(
+            on_phone("PowerPoint (.pptx) e PCB", true),
+            "PowerPoint (.pptx) e PCB"
+        );
+        assert_eq!(on_phone("Padrão do Windows", true), "Padrão do aparelho");
+        assert_eq!(on_phone("Windows default", false), "device default");
     }
 
     #[test]

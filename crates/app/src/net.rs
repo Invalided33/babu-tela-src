@@ -292,7 +292,7 @@ pub type ApiResult<T = Value> = Result<T, ApiError>;
 
 /// Shown when the server cannot be reached at all, as opposed to answering
 /// with an error.
-const UNREACHABLE: &str = "Não foi possível falar com o servidor em ";
+pub const UNREACHABLE: &str = "Não foi possível falar com o servidor em ";
 
 /// Shown when the server answers with something other than a message.
 const GENERIC: &str = "Algo deu errado";
@@ -307,6 +307,21 @@ pub struct Api {
     /// parallel calls only signs out once.
     expired: AtomicBool,
     test: Option<String>,
+}
+
+/// Every HTTP client starts here. On Android the certificates are checked
+/// against the system's own store (android/mod.rs): reqwest's platform
+/// verifier would need a Java part this app does not ship.
+pub fn client_builder() -> reqwest::ClientBuilder {
+    let builder = reqwest::Client::builder();
+    #[cfg(target_os = "android")]
+    let builder = builder
+        .tls_certs_only(crate::android::system_roots())
+        // Android freezes the app in the background (while the browser
+        // signs in, say), and the connections it kept open die meanwhile:
+        // one idle for a few seconds is not reused.
+        .pool_idle_timeout(std::time::Duration::from_secs(5));
+    builder
 }
 
 /// Picks the cryptography behind every HTTPS call. Both the HTTP client and
@@ -324,7 +339,7 @@ impl Api {
     pub fn new(base: &str) -> Arc<Api> {
         install_crypto_provider();
         let build = |secs: u64| {
-            let builder = Client::builder()
+            let builder = client_builder()
                 .timeout(Duration::from_secs(secs))
                 .connect_timeout(Duration::from_secs(10))
                 .user_agent(concat!("BabuTela/", env!("CARGO_PKG_VERSION")));
@@ -428,7 +443,10 @@ impl Api {
             Err(e) if e.is_timeout() => {
                 return Err(ApiError::msg("O servidor demorou demais para responder"));
             }
-            Err(_) => return Err(ApiError::msg(format!("{UNREACHABLE}{}", self.base))),
+            Err(e) => {
+                crate::logln!("api {}: {e:?}", req.path);
+                return Err(ApiError::msg(format!("{UNREACHABLE}{}", self.base)));
+            }
         };
         self.finish(res).await
     }

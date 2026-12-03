@@ -12,6 +12,7 @@ mod direct;
 pub mod friends;
 mod ink;
 pub mod members;
+pub mod mobile;
 pub mod modals;
 pub mod music;
 pub mod player;
@@ -56,7 +57,37 @@ pub fn draw(ui: &mut Ui, core: &mut Core) {
     let ctx = ui.ctx().clone();
     let mut acts = Acts::default();
     let fullscreen = ctx.input(|i| i.viewport().fullscreen.unwrap_or(false));
-    if !fullscreen {
+    if mobile::on() {
+        // No window to move or close on the phone: the system's bars are
+        // left alone instead.
+        mobile::safe_area(ui);
+        // A settings page opens on the list of its sections.
+        if core.modal.is_none() {
+            mobile::set_page_section(&ctx, false);
+        }
+        #[cfg(target_os = "android")]
+        if crate::android::take_back() {
+            if mobile::attach_sheet_open(&ctx) {
+                mobile::set_attach_sheet(&ctx, false);
+            } else if core.modal.is_some() {
+                // In a section of a settings page, back to their list first.
+                let page = matches!(
+                    core.modal,
+                    Some(
+                        crate::core::Modal::Settings { .. }
+                            | crate::core::Modal::ServerSettings { .. }
+                    )
+                );
+                if !(page && mobile::page_back(&ctx)) {
+                    core.modal = None;
+                }
+            } else if core.pop.is_some() {
+                core.pop = None;
+            } else if core.phase != Phase::Ready || !mobile::back(&ctx) {
+                crate::android::to_back();
+            }
+        }
+    } else if !fullscreen {
         titlebar(ui, core, &mut acts);
     }
     banner(ui, core, &mut acts);
@@ -71,9 +102,14 @@ pub fn draw(ui: &mut Ui, core: &mut Core) {
         Phase::Ready => app(ui, core, &mut acts),
     }
     modals::draw(&ctx, core, &mut acts);
+    if mobile::on() {
+        mobile::attach_sheet(&ctx, &mut acts);
+    }
     modals::pop(&ctx, core, &mut acts);
     toasts(&ctx, core);
-    resize_edges(&ctx);
+    if !mobile::on() {
+        resize_edges(&ctx);
+    }
     keys(&ctx, core, &mut acts);
     let dropped: Vec<std::path::PathBuf> = ctx.input(|i| {
         i.raw
@@ -127,6 +163,10 @@ fn time_stamp(ctx: &egui::Context) {
 
 /// The app itself: servers, the list, the conversation and the members.
 fn app(ui: &mut Ui, core: &mut Core, acts: &mut Acts) {
+    if mobile::on() {
+        mobile::app(ui, core, acts, content);
+        return;
+    }
     let fullscreen = ui.ctx().input(|i| i.viewport().fullscreen.unwrap_or(false));
     // In fullscreen, only the call view is shown: no rail, no sidebar, no
     // members panel, no titlebar. The call's buttons float over it
@@ -166,25 +206,28 @@ fn app(ui: &mut Ui, core: &mut Core, acts: &mut Acts) {
     }
     CentralPanel::default()
         .frame(Frame::new().fill(BG2()))
-        .show(ui, |ui| {
-            if core.view.is_home() && core.current_dm().is_none() {
-                friends::draw(ui, core, acts);
-            } else if let Some((_, c)) = core.current_channel() {
-                if c.is_voice() {
-                    stage::draw(ui, core, acts);
-                } else {
-                    chat::draw(ui, core, acts);
-                }
-            } else if core.current_dm().is_some() {
-                chat::draw(ui, core, acts);
-            } else {
-                empty(
-                    ui,
-                    t!("empty.no_channels_title"),
-                    t!("empty.no_channels_text"),
-                );
-            }
-        });
+        .show(ui, |ui| content(ui, core, acts));
+}
+
+/// What the middle shows: the friends, a conversation, a call.
+fn content(ui: &mut Ui, core: &mut Core, acts: &mut Acts) {
+    if core.view.is_home() && core.current_dm().is_none() {
+        friends::draw(ui, core, acts);
+    } else if let Some((_, c)) = core.current_channel() {
+        if c.is_voice() {
+            stage::draw(ui, core, acts);
+        } else {
+            chat::draw(ui, core, acts);
+        }
+    } else if core.current_dm().is_some() {
+        chat::draw(ui, core, acts);
+    } else {
+        empty(
+            ui,
+            t!("empty.no_channels_title"),
+            t!("empty.no_channels_text"),
+        );
+    }
 }
 
 /// Whether a section of a server's settings is shown to me there.
@@ -227,6 +270,7 @@ pub fn header(ui: &mut Ui, id: &str, add: impl FnOnce(&mut Ui)) {
             );
             ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                 ui.spacing_mut().item_spacing.x = 10.0;
+                mobile::back_button(ui);
                 add(ui);
             });
         });

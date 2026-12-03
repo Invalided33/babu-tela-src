@@ -18,7 +18,7 @@ use crate::util::{ApiError, ApiResult, INTERNAL, fail};
 
 /// Bumped whenever SCHEMA or the migrations below change, so a warm object
 /// only runs one query instead of the whole script.
-const SCHEMA_VERSION: &str = "15";
+const SCHEMA_VERSION: &str = "16";
 
 /// Columns that came after their table, added to it where missing (a table
 /// made by an older version), as `migrate` does: table, column, its type.
@@ -77,6 +77,10 @@ const ADDED_COLUMNS: &[(&str, &str, &str)] = &[
 // `e2e_prekeys` (12): each account's X-Wing key of the day, for the
 // conversations whose messages disappear, whose secret the apps delete a
 // few days later (forward secrecy).
+//
+// `push_tokens` (16): where Firebase reaches the phone app of one session
+// (push.rs), so a message still makes a notification with the app closed.
+// It goes with its session: signing out, or the session expiring, ends it.
 const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS users(
   id INTEGER PRIMARY KEY, username TEXT UNIQUE NOT NULL, display_name TEXT NOT NULL,
@@ -168,6 +172,11 @@ CREATE INDEX IF NOT EXISTS e2e_log_user ON e2e_log(user_id, seq);
 CREATE TABLE IF NOT EXISTS e2e_prekeys(
   user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE, day INTEGER NOT NULL,
   prekey TEXT NOT NULL, PRIMARY KEY(user_id, day));
+CREATE TABLE IF NOT EXISTS push_tokens(
+  token TEXT PRIMARY KEY, user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  session TEXT NOT NULL UNIQUE REFERENCES sessions(token_hash) ON DELETE CASCADE,
+  created INTEGER NOT NULL);
+CREATE INDEX IF NOT EXISTS push_tokens_user ON push_tokens(user_id);
 ";
 
 /// One result row keyed by column name, the shape the JSON API sends.

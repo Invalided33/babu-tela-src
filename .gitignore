@@ -1,10 +1,14 @@
 # Local secrets: the Cloudflare keys, the Google sign-in client and the
 # server's other secrets. Keep a copy somewhere safe.
 build/cloudflare.json
+# Firebase's settings for the Android app (cargo xtask android).
+build/google-services.json
+build/firebase-servico.json
 # Generated
 crates/worker/build/
 crates/worker/target/
 build/release/
+build/android/
 # The test video `cargo xtask medir midia` writes the first time.
 build/medidas/*.mp4
 target/
@@ -13,3 +17,11 @@ target/
 *.db-wal
 # Local tooling
 .claude/
+# The Android build (cargo xtask android): Gradle's folders and the Rust
+# library copied into the APK.
+crates/android/apk/.gradle/
+crates/android/apk/build/
+crates/android/apk/app/build/
+crates/android/apk/app/src/main/jniLibs/
+crates/android/apk/local.properties
+crates/android/apk/app/src/main/res/values/firebase.xml

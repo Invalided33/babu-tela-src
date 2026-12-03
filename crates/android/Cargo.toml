@@ -1,0 +1,87 @@
+# Babu Tela for Android: the same app as crates/app (its sources, its build
+# script), built as the native library of an APK. Nothing here is drawn by a
+# WebView: egui paints straight to the screen through Vulkan, like the
+# Windows app does through Direct3D 12.
+#
+# A package of its own so the Windows build never compiles the app twice
+# (a cdylib beside the .exe); it is out of the workspace's default members.
+# `cargo xtask android` builds it and packs the APK (crates/xtask/src/android.rs).
+[package]
+name = "babutela-android"
+description = "Babu Tela: chat de comunidades com texto, voz e vídeo (Android)"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+publish.workspace = true
+build = "../app/build.rs"
+
+[lib]
+name = "babutela"
+path = "../app/src/main.rs"
+crate-type = ["cdylib"]
+
+[build-dependencies]
+lzma-rust2.workspace = true
+winresource.workspace = true
+wuff.workspace = true
+
+[dependencies]
+babutela-buildinfo.workspace = true
+babutela-denoise.workspace = true
+arti-client.workspace = true
+async-trait.workspace = true
+base64.workspace = true
+betteroffice-pptx.workspace = true
+bytes.workspace = true
+bytemuck.workspace = true
+chrono.workspace = true
+cpal.workspace = true
+eframe = { workspace = true, features = ["android-game-activity"] }
+egui.workspace = true
+egui_extras.workspace = true
+epaint.workspace = true
+futures-util.workspace = true
+hex.workspace = true
+image.workspace = true
+libcrux-kem.workspace = true
+memmap2.workspace = true
+openh264.workspace = true
+openh264-sys2.workspace = true
+opus.workspace = true
+rand.workspace = true
+rand_core.workspace = true
+raw-window-handle.workspace = true
+reqwest.workspace = true
+ring.workspace = true
+rodio.workspace = true
+rtc.workspace = true
+rustls.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+sonora.workspace = true
+symphonia.workspace = true
+resvg.workspace = true
+tiny-skia.workspace = true
+tokio.workspace = true
+tokio-rustls.workspace = true
+tokio-tungstenite.workspace = true
+unicode-segmentation.workspace = true
+webpki-roots.workspace = true
+webrtc.workspace = true
+zip.workspace = true
+# Android's own Java side (permissions, opening links, the keyboard),
+# reached from Rust through JNI.
+jni = "0.22.4"
+ndk-context = "0.1.1"
+open = { package = "babutela-open-android", path = "open" }
+# The activity, for the text the on-screen keyboard types (android/mod.rs).
+android-activity = { version = "0.6.1", features = ["game-activity"] }
+rfd = { package = "babutela-rfd-android", path = "rfd" }
+
+# The AV1 decoder, without its assembly: on the emulator (x86_64) rav1d's x86
+# assembly does not link into a shared library (non-PIC relocations), and on
+# the phones (ARM) the crates.io package of rav1d 1.1.0 leaves out the
+# headers its ARM assembly includes (its `exclude` drops every *.h), so it
+# does not build at all. The Rust code decodes the same pictures, slower.
+rav1d = { version = "1.1.0", default-features = false, features = ["bitdepth_8", "bitdepth_16"] }

@@ -53,7 +53,22 @@ pub fn draw(ctx: &egui::Context, core: &mut Core, acts: &mut Acts) {
     }
     let focus = std::mem::take(&mut core.modal_focus);
     let width = if is_wide(&m) { WIDE } else { WIDTH };
-    let max_h = (ctx.content_rect().height() * 0.88 - 44.0).max(200.0);
+    // On the phone: as wide as the screen allows, in what the system's bars
+    // and the keyboard leave of it.
+    let safe = super::mobile::safe_rect(ctx);
+    let mobile = super::mobile::on();
+    let width = if mobile {
+        width.min(safe.width() - 16.0 - 44.0)
+    } else {
+        width
+    };
+    let max_h = if mobile {
+        (safe.height() * 0.92 - 44.0).max(160.0)
+    } else {
+        (ctx.content_rect().height() * 0.88 - 44.0).max(200.0)
+    };
+    let modal_id = Id::unique("modal");
+    let offset = safe.center() - ctx.content_rect().center();
     let frame = Frame::new()
         .fill(BG2())
         .corner_radius(CornerRadius::same(14))
@@ -64,7 +79,8 @@ pub fn draw(ctx: &egui::Context, core: &mut Core, acts: &mut Acts) {
             spread: 0,
             color: Color32::from_black_alpha(0xaa),
         });
-    let resp = egui::Modal::new(Id::unique("modal"))
+    let resp = egui::Modal::new(modal_id)
+        .area(egui::Modal::default_area(modal_id).anchor(egui::Align2::CENTER_CENTER, offset))
         .frame(frame)
         .backdrop_color(Color32::from_black_alpha(0xaa))
         .show(ctx, |ui| {

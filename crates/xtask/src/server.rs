@@ -27,7 +27,32 @@ pub fn run(args: &[String]) -> Result {
 }
 
 /// The secrets a server cannot do without.
+///
+/// One missing from the file but already on the Worker is fine: a deploy
+/// keeps the secrets it does not send (`keep_bindings`), so a
+/// build/cloudflare.json made again without them still publishes.
 pub fn check(cfg: &cf::Config) -> Result {
+    let wanted = ["PEPPER", "GOOGLE_CLIENT_ID", "GOOGLE_CLIENT_SECRET"];
+    if wanted.iter().any(|n| cfg.secret(n).is_none()) {
+        let on_worker = block_on(async { Cf::new(cfg)?.secret_names().await })??;
+        let mut local = cf::Config {
+            segredos: cfg.segredos.clone(),
+            ..Default::default()
+        };
+        for name in wanted {
+            if local.secret(name).is_none() && on_worker.iter().any(|n| n == name) {
+                println!("(segredo {name}: fica o que já está no Worker)");
+                local
+                    .segredos
+                    .insert(name.to_owned(), "(no Worker)".to_owned());
+            }
+        }
+        return check_local(&local);
+    }
+    check_local(cfg)
+}
+
+fn check_local(cfg: &cf::Config) -> Result {
     if cfg.secret("PEPPER").is_none() {
         fail!(
             "Falta \"segredos.PEPPER\" em {}: é a chave que assina os envios de arquivos.",
@@ -123,6 +148,23 @@ fn publish_server(cfg: &cf::Config) -> Result {
             if !value.is_empty() && !OBSOLETE_SECRETS.contains(&name.as_str()) {
                 cf.set_secret(name, value).await?;
             }
+        }
+        // The Firebase service account's key, the JSON file as the
+        // Firebase console gives it: the push notifications to the phones
+        // with the app closed (the Worker's push.rs).
+        let fcm = root().join("build/firebase-servico.json");
+        if let Ok(text) = std::fs::read_to_string(&fcm) {
+            let ok = serde_json::from_str::<serde_json::Value>(&text)
+                .is_ok_and(|v| v["private_key"].is_string() && v["client_email"].is_string());
+            if !ok {
+                fail!(
+                    "{} não é a chave de uma conta de serviço (Firebase → Configurações do \
+                     projeto → Contas de serviço → Gerar nova chave privada).",
+                    fcm.display()
+                );
+            }
+            println!("==> Notificações push (Firebase)");
+            cf.set_secret("FCM_SERVICE_ACCOUNT", &text).await?;
         }
         // The keys of the SFU the calls once went through. Calls are peer
         // to peer now, so the Worker should not keep them.

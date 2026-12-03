@@ -214,7 +214,7 @@ fn is_version(v: &str) -> bool {
 }
 
 async fn latest_ytdlp_version() -> Result<String, String> {
-    let client = reqwest::Client::builder()
+    let client = crate::net::client_builder()
         .user_agent(user_agent())
         .timeout(Duration::from_secs(10))
         .build()
@@ -239,7 +239,7 @@ async fn latest_ytdlp_version() -> Result<String, String> {
 /// `<dir>/<version>`.
 async fn download_ytdlp(version: &str, dir: &Path) -> Result<(), String> {
     let base = format!("https://github.com/yt-dlp/yt-dlp/releases/download/{version}");
-    let client = reqwest::Client::builder()
+    let client = crate::net::client_builder()
         .user_agent(user_agent())
         .timeout(Duration::from_secs(60))
         .build()
@@ -335,7 +335,7 @@ fn tidy(dir: &Path, keep: &str) {
 /// `expected`.
 async fn download_with_sha256(url: &str, path: &Path, expected: &str) -> Result<(), String> {
     // A stall gives up, a slow line does not: the files are 2 to 24 MB.
-    let client = reqwest::Client::builder()
+    let client = crate::net::client_builder()
         .user_agent(user_agent())
         .connect_timeout(Duration::from_secs(15))
         .read_timeout(Duration::from_secs(30))

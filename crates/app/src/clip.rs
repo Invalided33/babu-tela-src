@@ -106,6 +106,7 @@ impl Keys {
 
 /// The text on the clipboard, with Windows' line ends made plain (as
 /// egui-winit pastes it), when there is any.
+#[cfg(windows)]
 pub fn text() -> Option<String> {
     let text = arboard::Clipboard::new().ok()?.get_text().ok()?;
     let text = text.replace("\r\n", "\n");
@@ -113,6 +114,7 @@ pub fn text() -> Option<String> {
 }
 
 /// The files copied in Explorer that are still there (folders left out).
+#[cfg(windows)]
 pub fn files() -> Vec<PathBuf> {
     if !clipboard_win::raw::is_format_avail(clipboard_win::formats::CF_HDROP) {
         return Vec::new();
@@ -127,6 +129,7 @@ pub fn files() -> Vec<PathBuf> {
 
 /// Whether there is a picture: a PNG (browsers, the Snipping Tool) or a
 /// bitmap (Windows makes each kind of bitmap from the others).
+#[cfg(windows)]
 pub fn has_image() -> bool {
     use clipboard_win::{formats, raw};
     png_format().is_some_and(raw::is_format_avail)
@@ -153,6 +156,7 @@ pub fn just_a_link(text: &str) -> bool {
 /// own>/<name>` (a PNG): as the program that copied it made it when it put
 /// a PNG (transparency and all, nothing decoded), or else its bitmap, made
 /// a PNG.
+#[cfg(windows)]
 pub fn save_image(dir: &Path, name: &str) -> Result<PathBuf, String> {
     let png = match raw_png() {
         Some(png) => png,
@@ -172,11 +176,13 @@ pub fn save_image(dir: &Path, name: &str) -> Result<PathBuf, String> {
 }
 
 /// The "PNG" format programs register to put a PNG file on the clipboard.
+#[cfg(windows)]
 fn png_format() -> Option<u32> {
     clipboard_win::raw::register_format("PNG").map(|f| f.get())
 }
 
 /// The PNG on the clipboard, as it was put there, when there is a sound one.
+#[cfg(windows)]
 fn raw_png() -> Option<Vec<u8>> {
     let format = png_format()?;
     if !clipboard_win::raw::is_format_avail(format) {
@@ -190,6 +196,7 @@ fn raw_png() -> Option<Vec<u8>> {
 
 /// Opens the clipboard, trying again for a moment while another program
 /// has it open (as browsers do: 5 ms apart).
+#[cfg(windows)]
 fn open() -> Option<clipboard_win::Clipboard> {
     for _ in 0..10 {
         if let Ok(c) = clipboard_win::Clipboard::new() {
@@ -255,6 +262,7 @@ fn unique() -> String {
 /// on the clipboard as a PNG and as a bitmap (arboard: the PNG first, which
 /// browsers, Office and chat apps take, then a DIBV5, from which Windows
 /// makes the older bitmaps Paint reads).
+#[cfg(windows)]
 pub fn put_image(bytes: &[u8]) -> Result<(), String> {
     let (w, h) = image::ImageReader::new(Cursor::new(bytes))
         .with_guessed_format()
@@ -489,4 +497,33 @@ mod tests {
         assert_ne!(unique(), unique());
         let _ = std::fs::remove_dir_all(&root);
     }
+}
+
+// ---------------------------------------------------------------- Android
+
+/// The phone's clipboard: text through Android's ClipboardManager
+/// (android/mod.rs). Pictures and files copied elsewhere are not read yet.
+#[cfg(target_os = "android")]
+pub fn text() -> Option<String> {
+    crate::android::clipboard_text().filter(|t| !t.is_empty())
+}
+
+#[cfg(target_os = "android")]
+pub fn files() -> Vec<PathBuf> {
+    Vec::new()
+}
+
+#[cfg(target_os = "android")]
+pub fn has_image() -> bool {
+    false
+}
+
+#[cfg(target_os = "android")]
+pub fn save_image(_dir: &Path, _name: &str) -> Result<PathBuf, String> {
+    Err("sem imagem na área de transferência".into())
+}
+
+#[cfg(target_os = "android")]
+pub fn put_image(_bytes: &[u8]) -> Result<(), String> {
+    Err("copiar imagens ainda não funciona no celular".into())
 }

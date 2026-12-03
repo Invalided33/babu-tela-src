@@ -105,17 +105,26 @@ pub fn start(
 }
 
 /// COM on this thread, for Windows' PDF reader, until dropped.
+#[cfg_attr(not(windows), allow(dead_code))]
 struct Com(bool);
 
 impl Com {
+    #[cfg(windows)]
     fn start() -> Com {
         use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx};
         // SAFETY: started on this thread, and stopped on it by Drop (only
         // when it started here).
         Com(unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.is_ok())
     }
+
+    /// No COM on Android.
+    #[cfg(not(windows))]
+    fn start() -> Com {
+        Com(false)
+    }
 }
 
+#[cfg(windows)]
 impl Drop for Com {
     fn drop(&mut self) {
         if self.0 {
@@ -127,6 +136,7 @@ impl Drop for Com {
 
 /// Drawing is work for the background: the call's sound and video, and
 /// the window, go first.
+#[cfg(windows)]
 fn lower_priority() {
     use windows_sys::Win32::System::Threading::{
         GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
@@ -134,6 +144,10 @@ fn lower_priority() {
     // SAFETY: the pseudo-handle of this very thread, valid while it runs.
     unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL) };
 }
+
+/// On Android the thread keeps its priority.
+#[cfg(not(windows))]
+fn lower_priority() {}
 
 fn run(path: &Path, id: u32, slides: &Slides) -> Result<(), String> {
     let opening = Instant::now();

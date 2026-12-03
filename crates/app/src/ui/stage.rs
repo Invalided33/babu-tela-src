@@ -198,7 +198,15 @@ pub fn draw(ui: &mut Ui, core: &mut Core, acts: &mut Acts) {
                 {
                     acts.later(|c| c.show_members = !c.show_members);
                 }
-                if widgets::icon_button(ui, Icon::Expand, 34.0, Ib::Bare, t!("stage.fullscreen"))
+                // The phone's app is always the whole screen.
+                if !super::mobile::on()
+                    && widgets::icon_button(
+                        ui,
+                        Icon::Expand,
+                        34.0,
+                        Ib::Bare,
+                        t!("stage.fullscreen"),
+                    )
                     .clicked()
                 {
                     set_fullscreen(ui.ctx(), true);
@@ -222,11 +230,20 @@ pub fn draw(ui: &mut Ui, core: &mut Core, acts: &mut Acts) {
                     if joined {
                         // The microphone and the sound are by the gear in
                         // the side panel; here, what goes with the call.
-                        let n = STAGE_BUTTONS.len() as f32;
+                        // The phone has no side panel next to the call.
+                        let which = if super::mobile::on() {
+                            super::sidebar::MOBILE_STAGE_BUTTONS
+                        } else {
+                            STAGE_BUTTONS
+                        };
+                        let side = if super::mobile::on() { 56.0 } else { 48.0 };
+                        let n = which.len() as f32;
                         ui.allocate_ui_with_layout(
-                            vec2(n * 48.0 + (n - 1.0) * GAP, 48.0),
+                            vec2(n * side + (n - 1.0) * GAP, side),
                             Layout::left_to_right(Align::Center),
-                            |ui| super::sidebar::voice_buttons(ui, core, acts, 48.0, STAGE_BUTTONS),
+                            |ui| {
+                                super::sidebar::voice_buttons(ui, core, acts, side, which);
+                            },
                         );
                     } else if may_join {
                         if Button::primary(t!("stage.join_call")).show(ui).clicked() {

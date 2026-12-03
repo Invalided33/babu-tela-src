@@ -46,6 +46,9 @@ pub fn draw(ui: &mut Ui, core: &mut Core, acts: &mut Acts) {
         .filter(|f| f.state != FriendState::Accepted)
         .count();
     let current = core.friend_tab;
+    if super::mobile::on() {
+        return mobile(ui, core, current, pending, acts);
+    }
     super::header(ui, "friends-head", |ui| {
         ui.add(Icon::Users.tinted(MUTED()));
         ui.label(
@@ -86,6 +89,205 @@ pub fn draw(ui: &mut Ui, core: &mut Core, acts: &mut Acts) {
                     _ => list(ui, core, current, acts),
                 });
         });
+}
+
+// ---------------------------------------------------------------- the phone
+
+/// The page on the phone, the way Discord's app has it: the title with
+/// "adicionar amigo" at its right, the tabs on a strip under it that slides
+/// sideways, and rows to tap (a friend's opens the conversation) with round
+/// buttons instead of words.
+fn mobile(ui: &mut Ui, core: &mut Core, current: FriendTab, pending: usize, acts: &mut Acts) {
+    super::header(ui, "friends-head", |ui| {
+        ui.label(
+            egui::RichText::new(t!("friends.title"))
+                .font(theme::bold(16.0))
+                .color(TEXT()),
+        );
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            let on = current == FriendTab::Add;
+            let style = if on {
+                widgets::Ib::On
+            } else {
+                widgets::Ib::Bare
+            };
+            if widgets::icon_button(ui, Icon::UserPlus, 40.0, style, t!("friends.tab_add"))
+                .clicked()
+            {
+                acts.later(|c| c.friend_tab = FriendTab::Add);
+            }
+        });
+    });
+    egui::Panel::top(egui::Id::unique("friends-tabs"))
+        .resizable(false)
+        .show_separator_line(false)
+        .frame(Frame::new().inner_margin(Margin::symmetric(12, 10)))
+        .show(ui, |ui| {
+            ScrollArea::horizontal()
+                .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 8.0;
+                        let pending_label = if pending > 0 {
+                            tf!("friends.tab_pending_n", n = pending)
+                        } else {
+                            t!("friends.tab_pending").to_owned()
+                        };
+                        let tabs = [
+                            (FriendTab::Online, t!("friends.tab_online").to_owned()),
+                            (FriendTab::All, t!("friends.tab_all").to_owned()),
+                            (FriendTab::Pending, pending_label),
+                            (FriendTab::Blocked, t!("friends.tab_blocked").to_owned()),
+                        ];
+                        for (t, label) in tabs {
+                            if pill(ui, &label, current == t) {
+                                acts.later(move |c| c.friend_tab = t);
+                            }
+                        }
+                    });
+                });
+        });
+    egui::CentralPanel::default()
+        .frame(Frame::new().inner_margin(Margin::symmetric(12, 4)))
+        .show(ui, |ui| {
+            ScrollArea::vertical()
+                .auto_shrink([false, false])
+                .show(ui, |ui| match current {
+                    FriendTab::Add => add(ui, core, acts),
+                    FriendTab::Blocked => blocked(ui, core, acts),
+                    _ => mobile_list(ui, core, current, acts),
+                });
+        });
+}
+
+/// A tab on the phone's strip: a rounded pill, big enough for a thumb.
+fn pill(ui: &mut Ui, label: &str, on: bool) -> bool {
+    let galley = ui
+        .painter()
+        .layout_no_wrap(label.to_owned(), theme::bold(14.0), TEXT());
+    let size = galley.size() + vec2(28.0, 18.0);
+    let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
+    let radius = CornerRadius::same((size.y / 2.0) as u8);
+    let fg = if on {
+        widgets::paint_gradient(ui, rect, radius, 1.0);
+        ACCENT_INK()
+    } else {
+        ui.painter().rect_filled(rect, radius, BG3());
+        MUTED()
+    };
+    ui.painter()
+        .galley(rect.center() - galley.size() / 2.0, galley, fg);
+    resp.clicked()
+}
+
+fn mobile_list(ui: &mut Ui, core: &Core, tab: FriendTab, acts: &mut Acts) {
+    let all: Vec<&Friend> = core
+        .friends
+        .iter()
+        .filter(|f| match tab {
+            FriendTab::Pending => f.state != FriendState::Accepted,
+            FriendTab::Online => {
+                f.state == FriendState::Accepted && f.user.status.public() != Status::Offline
+            }
+            _ => f.state == FriendState::Accepted,
+        })
+        .collect();
+    let label = match tab {
+        FriendTab::Online => t!("friends.tab_online"),
+        FriendTab::Pending => t!("friends.list_pending"),
+        _ => t!("friends.list_all"),
+    };
+    ui.add_space(4.0);
+    widgets::caption(ui, &format!("{label} — {}", all.len()));
+    ui.add_space(4.0);
+    if all.is_empty() {
+        ui.add_space(8.0);
+        ui.label(egui::RichText::new(t!("friends.nobody_yet")).color(MUTED()));
+        return;
+    }
+    for f in all {
+        let uid = f.user.id;
+        let state = f.state;
+        let sub = match state {
+            FriendState::Incoming => t!("friends.wants_to_be"),
+            FriendState::Outgoing => t!("friends.request_sent"),
+            FriendState::Accepted => f.user.status.public().label(),
+        };
+        // The row first, so the buttons drawn on it after take their own taps.
+        let (rect, row) = ui.allocate_exact_size(vec2(ui.available_width(), 64.0), Sense::click());
+        if row.is_pointer_button_down_on() {
+            ui.painter()
+                .rect_filled(rect, CornerRadius::same(RADIUS_MD), BG3());
+        }
+        if row.clicked() && state == FriendState::Accepted {
+            super::mobile::open_chat(ui.ctx());
+            acts.later(move |c| c.open_dm(uid));
+        }
+        let mut inside = ui.new_child(
+            egui::UiBuilder::new()
+                .max_rect(rect.shrink2(vec2(6.0, 0.0)))
+                .layout(Layout::left_to_right(Align::Center)),
+        );
+        let ui = &mut inside;
+        ui.spacing_mut().item_spacing.x = 12.0;
+        widgets::avatar(ui, core, &f.user, 42.0, true, BG2());
+        let buttons = match state {
+            FriendState::Accepted => 2.0 * 40.0 + 8.0,
+            FriendState::Incoming => 2.0 * 40.0 + 8.0,
+            FriendState::Outgoing => 40.0,
+        };
+        ui.vertical(|ui| {
+            ui.set_width((ui.available_width() - buttons - 12.0).max(40.0));
+            ui.spacing_mut().item_spacing.y = 1.0;
+            widgets::ellipsis(ui, f.user.name(), theme::bold(15.0), TEXT());
+            widgets::ellipsis(ui, sub, theme::small(), MUTED());
+        });
+        let unfriend = move |acts: &mut Acts| {
+            acts.later(move |c| {
+                c.call(
+                    Req::delete(format!("/friends/{uid}")),
+                    Then::Nothing,
+                    ErrTo::Toast,
+                )
+            })
+        };
+        let round = |ui: &mut Ui, icon: Icon, style: widgets::Ib, tip: &str| {
+            widgets::icon_button(ui, icon, 40.0, style, tip).clicked()
+        };
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            ui.spacing_mut().item_spacing.x = 8.0;
+            match state {
+                FriendState::Accepted => {
+                    if round(ui, Icon::X, widgets::Ib::Normal, t!("settings.remove")) {
+                        unfriend(acts);
+                    }
+                    if round(ui, Icon::Chat, widgets::Ib::Normal, t!("friends.message")) {
+                        super::mobile::open_chat(ui.ctx());
+                        acts.later(move |c| c.open_dm(uid));
+                    }
+                }
+                FriendState::Incoming => {
+                    if round(ui, Icon::X, widgets::Ib::Normal, t!("friends.decline")) {
+                        unfriend(acts);
+                    }
+                    if round(ui, Icon::UserPlus, widgets::Ib::On, t!("friends.accept")) {
+                        acts.later(move |c| {
+                            c.call(
+                                Req::put(format!("/friends/{uid}")),
+                                Then::Nothing,
+                                ErrTo::Toast,
+                            )
+                        });
+                    }
+                }
+                FriendState::Outgoing => {
+                    if round(ui, Icon::X, widgets::Ib::Normal, t!("common.cancel")) {
+                        unfriend(acts);
+                    }
+                }
+            }
+        });
+    }
 }
 
 /// One row of the page (`.frow`): returns the rect to put buttons in.

@@ -1,6 +1,7 @@
 //! `cargo xtask <comando>`: the project's tooling, in Rust like the rest of
 //! it. The alias lives in .cargo/config.toml.
 
+mod android;
 mod call;
 mod cf;
 mod direto;
@@ -35,6 +36,10 @@ const HELP: &str = "\
 Uso: cargo xtask <comando>
 
   dev [argumentos]          abre o app em modo de desenvolvimento
+  android [--emulador | --celular] [--instalar]
+                            gera build/android/Babu Tela.apk (o mesmo app,
+                            nativo, para Android) e, com --instalar, o
+                            instala no emulador ou celular conectado
   servidor                  compila o servidor e publica na Cloudflare
   release [--endereco URL] [--so-instalador]
                             gera build/release/Babu Tela Setup.exe
@@ -100,6 +105,7 @@ fn main() -> ExitCode {
     let rest: Vec<String> = args.collect();
     let outcome = match command.as_str() {
         "dev" => tools::dev(&rest),
+        "android" => android::run_cmd(&rest),
         "servidor" => server::run(&rest),
         "release" => release::run(&rest),
         "publicar" => publish::run(&rest),
