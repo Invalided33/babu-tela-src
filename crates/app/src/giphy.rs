@@ -486,7 +486,7 @@ impl Giphy {
 
     fn at(ctx: egui::Context, rt: tokio::runtime::Handle, base: &str, fake: bool) -> Arc<Giphy> {
         crate::net::install_crypto_provider();
-        let builder = reqwest::Client::builder()
+        let builder = crate::net::client_builder()
             .timeout(Duration::from_secs(20))
             .connect_timeout(Duration::from_secs(10))
             .user_agent(concat!("BabuTela/", env!("CARGO_PKG_VERSION")));

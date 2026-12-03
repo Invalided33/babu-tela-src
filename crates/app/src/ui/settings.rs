@@ -151,6 +151,9 @@ pub fn page(
     tab: &mut SettingsTab,
     acts: &mut Acts,
 ) {
+    if super::mobile::on() {
+        return mobile_page(ctx, core, display_name, tab, acts);
+    }
     let screen = ctx.content_rect();
     let size = vec2(
         (screen.width() - 64.0).clamp(620.0, 1440.0),
@@ -256,6 +259,187 @@ pub fn page(
     if resp.should_close() {
         acts.later(Core::close_modal);
     }
+}
+
+// ---------------------------------------------------------------- the phone
+
+/// The page on the phone, the way Discord's app has it: the whole screen,
+/// first the list of the sections (who I am at the top, "Sair" at the end),
+/// and a section, once tapped, in its place, with the way back at the top.
+fn mobile_page(
+    ctx: &egui::Context,
+    core: &mut Core,
+    display_name: &mut String,
+    tab: &mut SettingsTab,
+    acts: &mut Acts,
+) {
+    let area = super::mobile::safe_rect(ctx);
+    let id = Id::unique("settings-page");
+    let open = super::mobile::page_section(ctx);
+    egui::Modal::new(id)
+        .area(
+            egui::Modal::default_area(id)
+                .anchor(Align2::LEFT_TOP, area.min - ctx.content_rect().min),
+        )
+        .frame(Frame::new().fill(BG1()))
+        .backdrop_color(BG0())
+        .show(ctx, |ui| {
+            let (rect, _) = ui.allocate_exact_size(area.size(), Sense::hover());
+            let title = if open {
+                tab_label(*tab)
+            } else {
+                t!("settings.title")
+            };
+            let (below, back) = super::mobile::page_head(ui, rect, title);
+            if back && !super::mobile::page_back(ctx) {
+                acts.later(Core::close_modal);
+            }
+            let mut content = ui.new_child(
+                egui::UiBuilder::new()
+                    .max_rect(below)
+                    .layout(Layout::top_down(Align::Min)),
+            );
+            let mut scroll = ScrollArea::vertical()
+                .id_salt(("settings-celular", open, tab.key()))
+                .auto_shrink([false, false]);
+            if let Some(y) = core.modal_scroll.take() {
+                scroll = scroll.vertical_scroll_offset(y);
+            }
+            scroll.show(&mut content, |ui| {
+                Frame::new()
+                    .inner_margin(Margin::symmetric(16, 12))
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.spacing_mut().item_spacing.y = 4.0;
+                        if !open {
+                            mobile_menu(ui, core, tab, acts);
+                            return;
+                        }
+                        ui.add_space(8.0);
+                        match tab {
+                            SettingsTab::Account => account(ui, core, display_name, acts),
+                            SettingsTab::Privacy => privacy(ui, core, acts),
+                            SettingsTab::Notifications => notifications(ui, core, acts),
+                            SettingsTab::Voice => voice(ui, core, acts),
+                            SettingsTab::Appearance => appearance(ui, core, acts),
+                            SettingsTab::Language => language(ui, acts),
+                            SettingsTab::System => system(ui, core, acts),
+                        }
+                        ui.add_space(32.0);
+                    });
+            });
+        });
+}
+
+/// The list of sections on the phone: tall rows for a thumb, in groups.
+fn mobile_menu(ui: &mut Ui, core: &Core, tab: &mut SettingsTab, acts: &mut Acts) {
+    ui.spacing_mut().item_spacing.y = 2.0;
+    if let Some(me) = core.me.clone() {
+        let (row, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 72.0), Sense::click());
+        if resp.is_pointer_button_down_on() {
+            ui.painter()
+                .rect_filled(row, CornerRadius::same(RADIUS_MD), BG2());
+        }
+        let av = Rect::from_center_size(pos2(row.left() + 30.0, row.center().y), vec2(52.0, 52.0));
+        widgets::paint_avatar(ui, core, &me, av, false, BG1());
+        let x = av.right() + 14.0;
+        let mut job = egui::text::LayoutJob::simple_singleline(
+            me.name().to_owned(),
+            theme::bold(17.0),
+            TEXT(),
+        );
+        job.wrap = egui::text::TextWrapping::truncate_at_width(row.right() - x - 6.0);
+        let name = ui.painter().layout_job(job);
+        ui.painter()
+            .galley(pos2(x, row.center().y - name.size().y), name, TEXT());
+        ui.painter().text(
+            pos2(x, row.center().y + 4.0),
+            Align2::LEFT_TOP,
+            t!("settings.edit_profile"),
+            theme::small(),
+            MUTED(),
+        );
+        if resp.clicked() {
+            pick(ui, tab, SettingsTab::Account, Some("perfil"));
+            super::mobile::set_page_section(ui.ctx(), true);
+        }
+        ui.add_space(8.0);
+    }
+    for (label, items) in groups() {
+        ui.add_space(10.0);
+        let caption = if label.is_empty() {
+            t!("settings.nav_user")
+        } else {
+            label
+        };
+        ui.label(
+            egui::RichText::new(caption.to_uppercase())
+                .size(12.5)
+                .color(MUTED()),
+        );
+        ui.add_space(4.0);
+        for item in items {
+            let (rect, resp) =
+                ui.allocate_exact_size(vec2(ui.available_width(), 52.0), Sense::click());
+            ui.painter().rect_filled(
+                rect,
+                CornerRadius::same(RADIUS_MD),
+                if resp.is_pointer_button_down_on() {
+                    BG3()
+                } else {
+                    BG2()
+                },
+            );
+            item.icon.image(20.0, TEXT()).paint_at(
+                ui,
+                Rect::from_center_size(pos2(rect.left() + 24.0, rect.center().y), vec2(20.0, 20.0)),
+            );
+            ui.painter().text(
+                pos2(rect.left() + 50.0, rect.center().y),
+                Align2::LEFT_CENTER,
+                item.label,
+                egui::FontId::proportional(15.5),
+                TEXT(),
+            );
+            Icon::Right.image(16.0, MUTED()).paint_at(
+                ui,
+                Rect::from_center_size(
+                    pos2(rect.right() - 20.0, rect.center().y),
+                    vec2(16.0, 16.0),
+                ),
+            );
+            if resp.clicked() {
+                pick(ui, tab, item.tab, None);
+                super::mobile::set_page_section(ui.ctx(), true);
+            }
+        }
+    }
+    ui.add_space(18.0);
+    let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 52.0), Sense::click());
+    ui.painter().rect_filled(
+        rect,
+        CornerRadius::same(RADIUS_MD),
+        DANGER.gamma_multiply(if resp.is_pointer_button_down_on() {
+            0.3
+        } else {
+            0.15
+        }),
+    );
+    Icon::LogOut.image(20.0, DANGER).paint_at(
+        ui,
+        Rect::from_center_size(pos2(rect.left() + 24.0, rect.center().y), vec2(20.0, 20.0)),
+    );
+    ui.painter().text(
+        pos2(rect.left() + 50.0, rect.center().y),
+        Align2::LEFT_CENTER,
+        t!("settings.signout"),
+        egui::FontId::proportional(15.5),
+        DANGER,
+    );
+    if resp.clicked() {
+        acts.later(|c| c.logout(false));
+    }
+    ui.add_space(24.0);
 }
 
 // ---------------------------------------------------------------- the menu
@@ -555,6 +739,33 @@ fn row_button(ui: &mut Ui, text: &str, danger: bool) -> egui::Response {
 /// A row: its name at the left (and what it is, under it), and at the right
 /// whatever `right` adds, right to left.
 fn row(ui: &mut Ui, label: &str, hint: &str, right: impl FnOnce(&mut Ui)) {
+    // The phone has no room for both side by side: the name, and under it,
+    // at the right, the value and its buttons.
+    if super::mobile::on() {
+        ui.spacing_mut().item_spacing.y = 2.0;
+        ui.label(egui::RichText::new(label).size(15.5).color(TEXT()));
+        if !hint.is_empty() {
+            ui.label(egui::RichText::new(hint).size(13.0).color(MUTED()));
+        }
+        ui.add_space(6.0);
+        ui.allocate_ui_with_layout(
+            vec2(ui.available_width(), 40.0),
+            Layout::right_to_left(Align::Center),
+            |ui| {
+                ui.spacing_mut().item_spacing.x = 12.0;
+                right(ui);
+            },
+        );
+        ui.spacing_mut().item_spacing.y = 4.0;
+        ui.add_space(14.0);
+        return;
+    }
+    side_by_side(ui, label, hint, 0.62, right);
+}
+
+/// The PC's row: the name at the left, `share` of the width at most, and
+/// the rest at the right.
+fn side_by_side(ui: &mut Ui, label: &str, hint: &str, share: f32, right: impl FnOnce(&mut Ui)) {
     let h = if hint.is_empty() { 48.0 } else { 58.0 };
     ui.allocate_ui_with_layout(
         vec2(ui.available_width(), h),
@@ -562,7 +773,7 @@ fn row(ui: &mut Ui, label: &str, hint: &str, right: impl FnOnce(&mut Ui)) {
         |ui| {
             ui.set_min_height(h);
             ui.vertical(|ui| {
-                ui.set_max_width(ui.available_width() * 0.62);
+                ui.set_max_width(ui.available_width() * share);
                 ui.spacing_mut().item_spacing.y = 2.0;
                 // Centred in the row, as the value at the right is.
                 ui.add_space(if hint.is_empty() { 13.0 } else { 9.0 });
@@ -583,7 +794,9 @@ fn row(ui: &mut Ui, label: &str, hint: &str, right: impl FnOnce(&mut Ui)) {
 /// A row with a switch at its right. Returns whether it was flipped.
 fn switch_row(ui: &mut Ui, label: &str, hint: &str, on: bool) -> bool {
     let mut flipped = false;
-    row(ui, label, hint, |ui| {
+    // A switch is small enough to stay at the name's right on the phone too.
+    let share = if super::mobile::on() { 0.78 } else { 0.62 };
+    side_by_side(ui, label, hint, share, |ui| {
         let (r, resp) = ui.allocate_exact_size(vec2(44.0, 26.0), Sense::click());
         crate::smoke::target(|| format!("chave:{label}"), r);
         let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
@@ -791,7 +1004,15 @@ fn privacy(ui: &mut Ui, core: &Core, acts: &mut Acts) {
 }
 
 fn notifications(ui: &mut Ui, core: &Core, acts: &mut Acts) {
-    heading(ui, "avisos", t!("settings.sub_alerts"));
+    heading(
+        ui,
+        "avisos",
+        if super::mobile::on() {
+            t!("settings.notifications")
+        } else {
+            t!("settings.sub_alerts")
+        },
+    );
     let on = core.shell.settings().notifications;
     if switch_row(
         ui,
@@ -816,18 +1037,32 @@ fn notifications(ui: &mut Ui, core: &Core, acts: &mut Acts) {
     for cue in Cue::ALL {
         let enabled = core.sounds.enabled(cue);
         let mut flip = false;
-        row(ui, cue.label(), "", |ui| {
-            let (r, resp) = ui.allocate_exact_size(vec2(44.0, 26.0), Sense::click());
-            let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
-            paint_switch(ui, r, enabled, resp.hovered());
-            flip = resp.clicked();
-            let label = tf!("settings.hear", name = cue.label());
-            if widgets::icon_button_sized(ui, Icon::Play, 30.0, 11.0, widgets::Ib::Normal, &label)
+        // A switch and a play button fit beside the name on the phone too.
+        side_by_side(
+            ui,
+            cue.label(),
+            "",
+            if super::mobile::on() { 0.6 } else { 0.62 },
+            |ui| {
+                let (r, resp) = ui.allocate_exact_size(vec2(44.0, 26.0), Sense::click());
+                let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
+                paint_switch(ui, r, enabled, resp.hovered());
+                flip = resp.clicked();
+                let label = tf!("settings.hear", name = cue.label());
+                if widgets::icon_button_sized(
+                    ui,
+                    Icon::Play,
+                    30.0,
+                    11.0,
+                    widgets::Ib::Normal,
+                    &label,
+                )
                 .clicked()
-            {
-                core.sounds.play_always(cue);
-            }
-        });
+                {
+                    core.sounds.play_always(cue);
+                }
+            },
+        );
         if flip {
             core.sounds.set_enabled(cue, !enabled);
             if !enabled {
@@ -880,6 +1115,10 @@ fn voice(ui: &mut Ui, core: &Core, acts: &mut Acts) {
             Noise::Desligada => t!("settings.noise_desligada"),
         },
     );
+    // The phone shares neither its screen nor its camera yet.
+    if super::mobile::on() {
+        return;
+    }
     rule(ui);
     heading(ui, "transmissao", t!("settings.tab_stream"));
     let mut q = QUALITIES
@@ -923,6 +1162,16 @@ fn language(ui: &mut Ui, acts: &mut Acts) {
 }
 
 fn system(ui: &mut Ui, core: &Core, acts: &mut Acts) {
+    if !super::mobile::on() {
+        windows(ui, core);
+        rule(ui);
+    }
+    heading(ui, "versao", t!("settings.sub_version"));
+    system_rest(ui, acts);
+}
+
+/// Starting with Windows, minimised, to the tray: the PC's only.
+fn windows(ui: &mut Ui, core: &Core) {
     heading(ui, "windows", t!("settings.sub_windows"));
     let s = core.shell.settings();
     for (key, label, hint, value) in [
@@ -949,17 +1198,23 @@ fn system(ui: &mut Ui, core: &Core, acts: &mut Acts) {
             core.shell.set_flag(key, !value);
         }
     }
-    rule(ui);
-    heading(ui, "versao", t!("settings.sub_version"));
+}
+
+fn system_rest(ui: &mut Ui, acts: &mut Acts) {
     row(
         ui,
         &tf!(
             "settings.version_label",
             version = babutela_buildinfo::VERSION
         ),
-        t!("settings.version_hint"),
+        if super::mobile::on() {
+            ""
+        } else {
+            t!("settings.version_hint")
+        },
         |ui| {
-            if row_button(ui, t!("settings.check_updates"), false).clicked() {
+            if !super::mobile::on() && row_button(ui, t!("settings.check_updates"), false).clicked()
+            {
                 acts.later(|c| c.check_update(crate::core::Check::Button));
             }
         },

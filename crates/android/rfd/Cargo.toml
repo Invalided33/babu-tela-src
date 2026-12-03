@@ -1,0 +1,14 @@
+# rfd's FileDialog, the part the app uses, for Android (crates/app calls
+# rfd::FileDialog on threads of its own and waits for the answer):
+# choosing files opens Android's own picker (MainActivity.pickFiles), and
+# saving goes to the app's Download folder, under the name offered.
+[package]
+name = "babutela-rfd-android"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+publish.workspace = true
+
+[dependencies]
+jni = "0.22.4"
+open = { package = "babutela-open-android", path = "../open" }

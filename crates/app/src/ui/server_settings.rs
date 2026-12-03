@@ -77,6 +77,11 @@ pub fn draw(ctx: &egui::Context, core: &mut Core, m: &mut Modal, acts: &mut Acts
             }
         }
     }
+    if super::mobile::on() {
+        return mobile(
+            ctx, core, sid, name, new_role, role, tab, search, member, acts,
+        );
+    }
     let full = ctx.content_rect();
     let fullscreen = ctx.input(|i| i.viewport().fullscreen.unwrap_or(false));
     let top = if fullscreen { 0.0 } else { TITLEBAR_H };
@@ -195,6 +200,103 @@ pub fn draw(ctx: &egui::Context, core: &mut Core, m: &mut Modal, acts: &mut Acts
     }
 }
 
+/// The page on the phone: the whole screen, the list of the sections first
+/// (the PC's menu, with taller rows), and the one tapped in its place.
+#[allow(clippy::too_many_arguments)]
+fn mobile(
+    ctx: &egui::Context,
+    core: &mut Core,
+    sid: i64,
+    name: &mut String,
+    new_role: &mut String,
+    role: &mut Option<RoleEditor>,
+    tab: &mut ServerTab,
+    search: &mut String,
+    member: &mut Option<i64>,
+    acts: &mut Acts,
+) {
+    let area = super::mobile::safe_rect(ctx);
+    let id = Id::unique("server-page");
+    let open = super::mobile::page_section(ctx);
+    let server_name = core.server(sid).map(|s| s.name.clone()).unwrap_or_default();
+    egui::Modal::new(id)
+        .area(
+            egui::Modal::default_area(id)
+                .anchor(Align2::LEFT_TOP, area.min - ctx.content_rect().min),
+        )
+        .frame(Frame::new().fill(BG1()))
+        .backdrop_color(BG0())
+        .show(ctx, |ui| {
+            let (rect, _) = ui.allocate_exact_size(area.size(), Sense::hover());
+            let heading = if open {
+                tab_title(*tab)
+            } else {
+                server_name.as_str()
+            };
+            let (below, back) = super::mobile::page_head(ui, rect, heading);
+            if back && !super::mobile::page_back(ctx) {
+                acts.later(Core::close_modal);
+            }
+            let dirty = open
+                && *tab == ServerTab::Overview
+                && core
+                    .server(sid)
+                    .is_some_and(|s| name.trim() != s.name && !name.trim().is_empty());
+            let mut content = ui.new_child(
+                egui::UiBuilder::new()
+                    .max_rect(below)
+                    .layout(Layout::top_down(Align::Min)),
+            );
+            let mut scroll = ScrollArea::vertical()
+                .id_salt(("server-page-celular", open, tab.key()))
+                .auto_shrink([false, false]);
+            if let Some(y) = core.modal_scroll.take() {
+                scroll = scroll.vertical_scroll_offset(y);
+            }
+            scroll.show(&mut content, |ui| {
+                Frame::new()
+                    .inner_margin(Margin::symmetric(16, 12))
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.spacing_mut().item_spacing.y = 4.0;
+                        if !open {
+                            nav_menu(ui, core, sid, tab, acts);
+                            return;
+                        }
+                        match *tab {
+                            ServerTab::Overview => overview(ui, core, sid, name, acts),
+                            ServerTab::Members => members(ui, core, sid, search, member, acts),
+                            ServerTab::Roles => roles(ui, core, sid, new_role, role, acts),
+                            ServerTab::Invites => invites(ui, core, sid, acts),
+                            ServerTab::Access => access(ui, core, sid, acts),
+                            ServerTab::Bans => bans(ui, core, sid, acts),
+                            ServerTab::Reports => {
+                                title(ui, t!("modal.reports_title"), t!("server.reports_hint"));
+                                reports(ui, core, sid, acts);
+                            }
+                        }
+                        ui.add_space(if dirty { 90.0 } else { 40.0 });
+                    });
+            });
+            if dirty {
+                save_bar(ui, core, sid, name, below.shrink2(vec2(16.0, 0.0)), acts);
+            }
+        });
+}
+
+/// A section's name, for the phone's title bar.
+fn tab_title(tab: ServerTab) -> &'static str {
+    match tab {
+        ServerTab::Overview => t!("server.tab_overview"),
+        ServerTab::Members => t!("server.tab_members"),
+        ServerTab::Roles => t!("modal.roles_title"),
+        ServerTab::Invites => t!("server.tab_invites"),
+        ServerTab::Access => t!("server.tab_access"),
+        ServerTab::Bans => t!("modal.bans_title"),
+        ServerTab::Reports => t!("modal.reports_title"),
+    }
+}
+
 type NavItem<'a> = (ServerTab, Icon, &'a str, usize);
 
 /// The menu: the sections in groups, the first under the server's name,
@@ -278,6 +380,8 @@ fn nav_menu(ui: &mut Ui, core: &Core, sid: i64, tab: &mut ServerTab, acts: &mut 
             }
             if item.clicked() {
                 *tab = *which;
+                // On the phone the list gives way to the section.
+                super::mobile::set_page_section(ui.ctx(), true);
             }
         }
         ui.add_space(6.0);
@@ -309,7 +413,9 @@ fn line(ui: &mut Ui) {
 
 /// One section in the menu, lit when it is open.
 fn item(ui: &mut Ui, icon: Icon, text: &str, on: bool, danger: bool) -> egui::Response {
-    let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 36.0), Sense::click());
+    // Taller on the phone, for a thumb.
+    let h = if super::mobile::on() { 52.0 } else { 36.0 };
+    let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), h), Sense::click());
     let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
     if on {
         ui.painter()

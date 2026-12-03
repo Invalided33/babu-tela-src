@@ -95,6 +95,9 @@ pub struct State {
     /// The places held in calls (see `VOICE_HOLD`), read from the database
     /// once per message too.
     holds: RefCell<Option<Vec<Sock>>>,
+    /// Notifications for phones with the app closed, sent after the
+    /// request or gateway message (push.rs).
+    pub push: Vec<crate::push::Push>,
     /// Uploads the sweep found abandoned, removed after the request.
     pub trash: Vec<Trash>,
     /// When the connections were last checked for apps gone silent
@@ -111,6 +114,7 @@ impl State {
             lim: HashMap::new(),
             socks: RefCell::new(None),
             holds: RefCell::new(None),
+            push: Vec::new(),
             trash: Vec::new(),
             last_sweep: Cell::new(0),
         }

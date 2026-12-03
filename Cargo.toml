@@ -7,10 +7,12 @@
 # there is no web version: the server only speaks the API.
 [workspace]
 resolver = "3"
-members = ["crates/buildinfo", "crates/app", "crates/denoise", "crates/setup", "crates/xtask"]
+members = ["crates/buildinfo", "crates/app", "crates/android", "crates/android/open", "crates/android/rfd", "crates/denoise", "crates/setup", "crates/xtask"]
+# The Android library (crates/android) is built only by `cargo xtask android`.
+default-members = ["crates/buildinfo", "crates/app", "crates/denoise", "crates/setup", "crates/xtask"]
 # What is in vendor/ are dependencies (see [patch.crates-io]), not ours to
 # test.
-exclude = ["crates/worker", "vendor/rtc", "vendor/rtc-dtls", "vendor/rtc-sctp", "vendor/saturating-time", "vendor/tor-dirclient"]
+exclude = ["crates/worker", "vendor/rtc", "vendor/rtc-dtls", "vendor/rtc-sctp", "vendor/saturating-time", "vendor/tor-dirclient", "vendor/eframe"]
 
 # The version lives only here: the app, the server and the installer read it.
 [workspace.package]
@@ -235,12 +237,17 @@ windows-sys = { version = "0.61.2", features = [
 # consensus was read: on Windows the Tor inside the app never connected. Why
 # and how is at the top of vendor/tor-dirclient/Cargo.toml and
 # vendor/saturating-time/Cargo.toml.
+#
+# And eframe, whose app logic now also runs on Android with the app in the
+# background (no window there): messages, their notifications and their
+# sound carry on. Why and how is at the top of vendor/eframe/Cargo.toml.
 [patch.crates-io]
 rtc = { path = "vendor/rtc" }
 rtc-dtls = { path = "vendor/rtc-dtls" }
 rtc-sctp = { path = "vendor/rtc-sctp" }
 tor-dirclient = { path = "vendor/tor-dirclient" }
 saturating-time = { path = "vendor/saturating-time" }
+eframe = { path = "vendor/eframe" }
 
 # Thin LTO, parallel codegen and incremental: full LTO in one codegen unit
 # ran on one core for minutes and rebuilt the whole app in every release.

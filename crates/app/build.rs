@@ -59,6 +59,13 @@ fn noto_font() {
 }
 
 fn main() {
+    // This script also builds the Android library (crates/android), whose
+    // package is another folder: the paths here are crates/app's.
+    let here =
+        std::path::PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR"));
+    if !here.join("assets").is_dir() {
+        std::env::set_current_dir(here.join("../app")).expect("indo para crates/app");
+    }
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-env-changed=BABUTELA_SERVER_URL");
     flag_font();

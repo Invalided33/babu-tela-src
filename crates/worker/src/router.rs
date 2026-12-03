@@ -153,6 +153,8 @@ async fn call(
     }
     let trash = std::mem::take(&mut hub.st.borrow_mut().trash);
     files::empty_trash(hub, trash).await;
+    let push = std::mem::take(&mut hub.st.borrow_mut().push);
+    crate::push::send(hub, push).await;
     match out {
         Ok(v) => json(200, &v),
         Err(e) => json_error(e.status, &e.msg),

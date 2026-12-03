@@ -1011,16 +1011,21 @@ impl Smoke {
                             .share(Some(crate::voice::sources::Source::Window(hwnd)));
                     }
                 } else if let Some(title) = kind.strip_prefix("window:") {
-                    let found = windows_capture::window::Window::enumerate()
-                        .unwrap_or_default()
-                        .into_iter()
-                        .find(|w| w.title().is_ok_and(|t| t.contains(title)));
-                    match found {
-                        Some(w) => core.voice.share(Some(crate::voice::sources::Source::Window(
-                            w.as_raw_hwnd() as isize,
-                        ))),
-                        None => crate::logln!("smoke: nenhuma janela com \"{title}\""),
+                    #[cfg(windows)]
+                    {
+                        let found = windows_capture::window::Window::enumerate()
+                            .unwrap_or_default()
+                            .into_iter()
+                            .find(|w| w.title().is_ok_and(|t| t.contains(title)));
+                        match found {
+                            Some(w) => core.voice.share(Some(
+                                crate::voice::sources::Source::Window(w.as_raw_hwnd() as isize),
+                            )),
+                            None => crate::logln!("smoke: nenhuma janela com \"{title}\""),
+                        }
                     }
+                    #[cfg(not(windows))]
+                    crate::logln!("smoke: sem janelas no Android ({title})");
                 } else {
                     // Measuring, the main screen goes the way asked, to
                     // compare: share:screen through Graphics Capture and
@@ -1153,6 +1158,7 @@ impl Smoke {
             }
             // Closes a window by its title, as if its X were clicked: tests
             // what happens to a share when the window goes away.
+            #[cfg(windows)]
             ("close-window", title) => {
                 let found = windows_capture::window::Window::enumerate()
                     .unwrap_or_default()
@@ -1212,6 +1218,7 @@ impl Smoke {
             }
             // video-teste:<path> writes a moving 720p video there (once),
             // for `media:` to play.
+            #[cfg(windows)]
             ("video-teste", path) => {
                 let path = std::path::PathBuf::from(path);
                 if !path.exists() {

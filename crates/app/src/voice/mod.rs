@@ -13,14 +13,19 @@ pub mod assemble;
 pub mod audio;
 pub mod av1;
 pub mod denoise;
+#[cfg_attr(target_os = "android", path = "../android/dxgi.rs")]
 pub mod dxgi;
+#[cfg_attr(target_os = "android", path = "../android/hw.rs")]
 pub mod hw;
+#[cfg_attr(target_os = "android", path = "../android/interop.rs")]
 pub mod interop;
+#[cfg_attr(target_os = "android", path = "../android/loopback.rs")]
 pub mod loopback;
 pub(crate) mod netem;
 pub mod plan;
 pub mod relay;
 pub mod rtc;
+#[cfg_attr(target_os = "android", path = "../android/sources.rs")]
 pub mod sources;
 pub(crate) mod udp;
 pub mod video;

@@ -1,0 +1,12 @@
+# The `open` crate's two calls, for Android: the app opens links and files
+# with `open::that` (crates/app), which on the phone asks the activity's
+# Java side (MainActivity.openUri) to hand them to whatever app takes them.
+[package]
+name = "babutela-open-android"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+publish.workspace = true
+
+[dependencies]
+jni = "0.22.4"

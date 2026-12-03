@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- The window behind the first frame: the app's dark background, so
+         opening it never flashes white. -->
+    <style name="BabuTheme" parent="Theme.AppCompat.NoActionBar">
+        <item name="android:windowBackground">@color/babu_bg</item>
+        <item name="android:statusBarColor">@color/babu_bg</item>
+        <item name="android:navigationBarColor">@color/babu_bg</item>
+    </style>
+    <color name="babu_bg">#1E1F22</color>
+</resources>

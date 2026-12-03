@@ -42,6 +42,8 @@ macro_rules! icons {
 icons! {
     Arrow => "arrow",
     Ban => "ban",
+    Camera => "camera",
+    Image => "image",
     Bell => "bell",
     BellOff => "bell-off",
     Chat => "chat",

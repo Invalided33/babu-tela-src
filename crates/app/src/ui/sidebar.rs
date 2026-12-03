@@ -374,6 +374,10 @@ fn conversations(ui: &mut Ui, core: &mut Core, acts: &mut Acts) {
         false,
     );
     if resp.clicked() {
+        // On the phone, the friends are a screen of their own (mobile.rs).
+        if super::mobile::on() {
+            super::mobile::open(ui.ctx(), super::mobile::Screen::Friends);
+        }
         acts.later(|c| c.go_to(View::HOME));
     }
     ui.add_space(12.0);
@@ -412,6 +416,7 @@ fn conversations(ui: &mut Ui, core: &mut Core, acts: &mut Acts) {
             unread.is_some(),
         );
         if resp.clicked() {
+            super::mobile::open_chat(ui.ctx());
             let id = d.id;
             acts.later(move |c| c.go_to(View::Home { channel: Some(id) }));
         }
@@ -556,6 +561,7 @@ fn channel_row(ui: &mut Ui, core: &Core, s: &Server, c: &Channel, manage: bool, 
     }
     // Clicking the gear must not also open the channel.
     if resp.clicked() && !gear_clicked {
+        super::mobile::open_chat(ui.ctx());
         let (sid, cid) = (s.id, c.id);
         acts.later(move |core| core.open_channel(sid, cid));
     }
@@ -653,6 +659,22 @@ pub enum CallButton {
 /// The microphone, the sound and the music, by the gear under "Voz
 /// conectada", as Discord has them.
 pub const SOUND_BUTTONS: &[CallButton] = &[CallButton::Mic, CallButton::Sound, CallButton::Music];
+
+/// The phone has no music in calls yet (it plays through yt-dlp, a PC
+/// program).
+fn sound_buttons() -> &'static [CallButton] {
+    if super::mobile::on() {
+        &[CallButton::Mic, CallButton::Sound]
+    } else {
+        SOUND_BUTTONS
+    }
+}
+
+/// Under the call view on the phone: what works there (no screen to share,
+/// no camera yet), with the microphone and the sound, which have no side
+/// panel next to them.
+pub const MOBILE_STAGE_BUTTONS: &[CallButton] =
+    &[CallButton::Mic, CallButton::Sound, CallButton::Hang];
 
 /// What stays under the call view: the camera, the screen, drawing and
 /// hanging up (the microphone and the sound are in the side panel).
@@ -785,19 +807,37 @@ fn voice_panel(ui: &mut Ui, core: &mut Core, acts: &mut Acts) {
         top,
         Stroke::new(1.0, BG0()),
     );
+    // On the phone the way out of the call is right here too, at the right
+    // (Discord's "Desconectar"); under the call view on
+    // the PC.
+    let mobile = super::mobile::on();
     let resp = ui
-        .vertical(|ui| {
-            ui.label(
-                egui::RichText::new(t!("call.connected"))
-                    .font(theme::bold(13.0))
-                    .color(ACCENT()),
-            );
-            widgets::ellipsis(ui, &place, theme::small(), MUTED());
+        .horizontal(|ui| {
+            let buttons = if mobile { 44.0 } else { 0.0 };
+            let text = ui
+                .vertical(|ui| {
+                    ui.set_width((ui.available_width() - buttons).max(40.0));
+                    ui.label(
+                        egui::RichText::new(t!("call.connected"))
+                            .font(theme::bold(13.0))
+                            .color(ACCENT()),
+                    );
+                    widgets::ellipsis(ui, &place, theme::small(), MUTED());
+                })
+                .response;
+            if mobile {
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    voice_buttons(ui, core, acts, 40.0, &[CallButton::Hang]);
+                });
+            }
+            text
         })
-        .response
+        .inner
         .interact(Sense::click())
         .on_hover_cursor(CursorIcon::PointingHand);
     if resp.clicked() {
+        super::mobile::open_chat(ui.ctx());
         acts.later(move |c| {
             c.go_to(View::Server {
                 server: sid,
@@ -814,7 +854,11 @@ fn user_panel(ui: &mut Ui, core: &mut Core, acts: &mut Acts) {
     let Some(me) = core.me.clone() else { return };
     let in_call = core.voice_location().is_some();
     const SIDE: f32 = 32.0;
-    let buttons = if in_call { 1 + SOUND_BUTTONS.len() } else { 1 };
+    let buttons = if in_call {
+        1 + sound_buttons().len()
+    } else {
+        1
+    };
     let room = buttons as f32 * SIDE + (buttons - 1) as f32 * 2.0 + 10.0;
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 10.0;
@@ -835,7 +879,7 @@ fn user_panel(ui: &mut Ui, core: &mut Core, acts: &mut Acts) {
             }
             if in_call {
                 // Right to left: the sound, then the microphone.
-                let order: Vec<CallButton> = SOUND_BUTTONS.iter().rev().copied().collect();
+                let order: Vec<CallButton> = sound_buttons().iter().rev().copied().collect();
                 voice_buttons(ui, core, acts, SIDE, &order);
             }
         });

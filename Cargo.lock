@@ -267,6 +267,7 @@ dependencies = [
  "ndk-context",
  "ndk-sys",
  "num_enum",
+ "simd_cesu8",
  "thiserror 2.0.21",
 ]
 
@@ -826,6 +827,65 @@ dependencies = [
 ]
 
 [[package]]
+name = "babutela-android"
+version = "0.14.5"
+dependencies = [
+ "android-activity",
+ "arti-client",
+ "async-trait",
+ "babutela-buildinfo",
+ "babutela-denoise",
+ "babutela-open-android",
+ "babutela-rfd-android",
+ "base64 0.22.1",
+ "betteroffice-pptx",
+ "bytemuck",
+ "bytes",
+ "chrono",
+ "cpal",
+ "eframe",
+ "egui",
+ "egui_extras",
+ "epaint",
+ "futures-util",
+ "hex",
+ "image",
+ "jni",
+ "libcrux-kem",
+ "lzma-rust2",
+ "memmap2",
+ "ndk-context",
+ "openh264",
+ "openh264-sys2",
+ "opus",
+ "rand 0.10.3",
+ "rand_core 0.10.1",
+ "rav1d",
+ "raw-window-handle",
+ "reqwest",
+ "resvg 0.48.1",
+ "ring",
+ "rodio",
+ "rtc",
+ "rustls",
+ "serde",
+ "serde_json",
+ "sha2 0.11.1",
+ "sonora",
+ "symphonia",
+ "tiny-skia 0.12.0",
+ "tokio",
+ "tokio-rustls",
+ "tokio-tungstenite",
+ "unicode-segmentation",
+ "webpki-roots 1.0.9",
+ "webrtc",
+ "winresource",
+ "wuff",
+ "zip",
+]
+
+[[package]]
 name = "babutela-buildinfo"
 version = "0.14.5"
 
@@ -835,6 +895,21 @@ version = "0.14.5"
 dependencies = [
  "realfft",
  "tract-onnx",
+]
+
+[[package]]
+name = "babutela-open-android"
+version = "0.14.5"
+dependencies = [
+ "jni",
+]
+
+[[package]]
+name = "babutela-rfd-android"
+version = "0.14.5"
+dependencies = [
+ "babutela-open-android",
+ "jni",
 ]
 
 [[package]]
@@ -2440,8 +2515,6 @@ dependencies = [
 [[package]]
 name = "eframe"
 version = "0.37.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9c5642501a65ca657d05f00c643a5c14ff2346cb3818032bfe23d58e1f8e5f84"
 dependencies = [
  "ahash",
  "bytemuck",

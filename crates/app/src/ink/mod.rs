@@ -24,6 +24,7 @@
 //! fraction of its height, so a stroke lands in the same place of the
 //! picture at whatever size each person shows it.
 
+#[cfg_attr(target_os = "android", path = "../android/overlay.rs")]
 pub mod overlay;
 pub mod paint;
 mod raster;

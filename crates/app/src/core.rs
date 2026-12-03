@@ -551,6 +551,10 @@ pub enum Msg {
     },
     Picked(Pick, Vec<PathBuf>),
     Alive,
+    /// How registering this phone for push notifications went: the token,
+    /// and whether the server took it (android/, the server's push.rs).
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+    PushRegistered(String, bool),
     Offline(Duration),
     Tray(TrayAction),
     Navigate(View),
@@ -622,6 +626,10 @@ pub enum Msg {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Pick {
     Attach,
+    /// Attached too, from the phone's photos and videos.
+    Media,
+    /// Attached too: a photo taken now with the phone's camera.
+    Camera,
     Avatar,
     /// The picture of this server.
     ServerIcon(i64),
@@ -741,6 +749,10 @@ pub struct Core {
     pub api: Arc<Api>,
     pub gw: gateway::Sender,
     gw_task: Option<tokio::task::JoinHandle<()>>,
+    /// The Firebase token this session registered on the server (Android),
+    /// and when to look at it next.
+    push_token: Option<String>,
+    push_check: Option<Instant>,
     tx: mpsc::Sender<Msg>,
     rx: mpsc::Receiver<Msg>,
     pub shell: Arc<Shell>,
@@ -945,6 +957,12 @@ fn square_png(path: &std::path::Path, side: u32) -> Result<std::path::PathBuf, S
 /// it in its folder, on a thread of its own.
 fn reveal(path: PathBuf, folder: bool) {
     std::thread::spawn(move || {
+        // No Explorer on the phone: the file itself opens.
+        #[cfg(not(windows))]
+        let _ = folder;
+        #[cfg(not(windows))]
+        let opened = open::that(&path);
+        #[cfg(windows)]
         let opened = if folder {
             // Explorer reads `/select,"<path>"` as it is, quotes and all,
             // so it goes without the usual quoting.
@@ -1180,6 +1198,8 @@ impl Core {
             api,
             gw,
             gw_task: None,
+            push_token: None,
+            push_check: None,
             tx,
             rx,
             shell,
@@ -1342,6 +1362,7 @@ impl Core {
         self.resend_unconfirmed(false);
         self.media.tick();
         self.giphy.tick();
+        self.push_register();
         let now = Instant::now();
         self.toasts.retain(|t| t.until > now);
         let mut next: Option<Instant> = self.toasts.iter().map(|t| t.until).min();
@@ -1410,6 +1431,37 @@ impl Core {
         }
     }
 
+    /// On Android: tells the server where Firebase reaches this phone, so a
+    /// message still makes a notification with the app closed. Looked at
+    /// every few seconds: Firebase hands its token over when it has one, and
+    /// may change it.
+    fn push_register(&mut self) {
+        #[cfg(target_os = "android")]
+        {
+            if self.me.is_none() || self.api.token().is_none() {
+                return;
+            }
+            let now = Instant::now();
+            if self.push_check.is_some_and(|at| at > now) {
+                return;
+            }
+            self.push_check = Some(now + Duration::from_secs(15));
+            let Some(token) = crate::android::push_token() else {
+                return;
+            };
+            if self.push_token.as_deref() == Some(token.as_str()) {
+                return;
+            }
+            self.push_token = Some(token.clone());
+            let api = self.api.clone();
+            self.spawn(async move {
+                let req = Req::put("/api/push").with(json!({ "token": token }));
+                let ok = api.call(&req).await.is_ok();
+                Msg::PushRegistered(token, ok)
+            });
+        }
+    }
+
     fn handle(&mut self, msg: Msg) {
         match msg {
             Msg::Gw(generation, ev) => {
@@ -1451,7 +1503,7 @@ impl Core {
                     Err(e) => self.toast(crate::tf!("chat.copy_failed", e = e)),
                 }
             }
-            Msg::Picked(Pick::Attach, paths) => self.add_files(paths),
+            Msg::Picked(Pick::Attach | Pick::Media | Pick::Camera, paths) => self.add_files(paths),
             Msg::Picked(Pick::Avatar, paths) => {
                 if let Some(path) = paths.into_iter().next() {
                     let api = self.api.clone();
@@ -1480,6 +1532,14 @@ impl Core {
                 }
             }
             Msg::Alive => self.server_answered(),
+            Msg::PushRegistered(token, ok) => {
+                if !ok && self.push_token.as_deref() == Some(token.as_str()) {
+                    self.push_token = None;
+                    // Tried again in a while (a server from before this has no
+                    // such route).
+                    self.push_check = Some(Instant::now() + Duration::from_secs(300));
+                }
+            }
             Msg::Offline(delay) => {
                 self.phase = Phase::Waiting {
                     retry: Some(Instant::now() + delay),
@@ -1929,6 +1989,8 @@ impl Core {
         self.asked_with.clear();
         self.expiring.clear();
         self.direct_send = false;
+        self.push_token = None;
+        self.push_check = None;
         self.gw.end();
         if let Some(task) = self.gw_task.take() {
             task.abort();
@@ -2882,7 +2944,22 @@ impl Core {
         let dnd = self.me.as_ref().is_some_and(|u| u.status == Status::Dnd);
         let warn = hot || (level == NotifyLevel::All && !silenced);
         if warn && !dnd {
-            self.sounds.play(Cue::Message);
+            // On the phone the app's own sound plays while it is on screen;
+            // away from it, the notification's own (the phone's, its volume,
+            // its silent mode) does, instead of both.
+            #[cfg(target_os = "android")]
+            let on_screen = crate::android::in_front();
+            #[cfg(not(target_os = "android"))]
+            let on_screen = false;
+            // (On the PC, always.)
+            if !cfg!(target_os = "android") || on_screen {
+                self.sounds.play(Cue::Message);
+            }
+            if on_screen {
+                // The app on screen shows the unread mark itself: no
+                // notification over it.
+                return;
+            }
             let mut view = View::Home { channel: Some(cid) };
             let mut place = String::new();
             if dm.is_none() {
@@ -3217,7 +3294,9 @@ impl Core {
             }
         }
         self.stick_bottom = true;
-        self.focus_composer = true;
+        // On the phone a conversation opens to be read: the keyboard would
+        // cover half of it. It comes up at a tap on the field.
+        self.focus_composer = !cfg!(target_os = "android");
     }
 
     pub fn load_messages(&mut self, cid: i64, before: Option<i64>) {
@@ -3863,6 +3942,14 @@ impl Core {
             let dialog = rfd::FileDialog::new();
             let picked = match pick {
                 Pick::Attach => dialog.set_title("Anexar arquivos").pick_files(),
+                Pick::Media => dialog
+                    .set_title("Fotos e vídeos")
+                    .add_filter("Fotos e vídeos", &["image/*", "video/*"])
+                    .pick_files(),
+                #[cfg(target_os = "android")]
+                Pick::Camera => rfd::take_photo().map(|p| vec![p]),
+                #[cfg(not(target_os = "android"))]
+                Pick::Camera => None,
                 Pick::Avatar => dialog
                     .set_title("Escolher foto")
                     .add_filter("Imagens", &["png", "jpg", "jpeg", "gif", "webp"])

@@ -13,6 +13,7 @@
 //! pictures into textures at the size they are shown.
 
 pub mod fonts;
+#[cfg_attr(target_os = "android", path = "../android/pdf.rs")]
 mod pdf;
 mod pptx;
 pub mod render;

@@ -13,6 +13,7 @@
 //! sound reaches them.
 
 mod audio;
+#[cfg_attr(target_os = "android", path = "../android/mf.rs")]
 pub mod mf;
 pub mod output;
 mod remote;
