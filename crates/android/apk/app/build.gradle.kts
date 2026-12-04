@@ -3,13 +3,31 @@ plugins {
 }
 
 // The version comes from the workspace's Cargo.toml (`cargo xtask android`
-// passes it), like the Windows installer's.
+// passes it), like the Windows installer's, and with it the build: the
+// APKs published for one version (`cargo xtask android --publicar`) are
+// numbered, so each is newer than the last for Android and for the app's
+// own updates (crates/app/src/android/update.rs reads the same rule).
 val babuVersion = (project.findProperty("babuVersion") as String?) ?: "0.0.1"
-val babuCode = babuVersion.split(".").map { it.toInt() }.let { (a, b, c) -> a * 10000 + b * 100 + c }
+val babuBuild = ((project.findProperty("babuBuild") as String?) ?: "0").toInt()
+val babuCode = babuVersion.split(".").map { it.toInt() }
+    .let { (a, b, c) -> (a * 10000 + b * 100 + c) * 1000 + babuBuild }
+// The key every APK is signed with: an update must have the one the
+// installed app has, or Android refuses it.
+val babuKeystore = project.findProperty("babuKeystore") as String?
 
 android {
     namespace = "com.babutela.app"
     compileSdk = 36
+    signingConfigs {
+        if (babuKeystore != null) {
+            create("babu") {
+                storeFile = file(babuKeystore)
+                storePassword = project.findProperty("babuKeystorePass") as String?
+                keyAlias = project.findProperty("babuKeyAlias") as String?
+                keyPassword = project.findProperty("babuKeystorePass") as String?
+            }
+        }
+    }
     // Where the NDK the Rust library was built with lives (for the
     // C++ runtime GameActivity's native side needs, none here).
     defaultConfig {
@@ -17,14 +35,14 @@ android {
         minSdk = 26
         targetSdk = 36
         versionCode = babuCode
-        versionName = babuVersion
+        versionName = "$babuVersion+$babuBuild"
     }
     buildTypes {
         release {
             isMinifyEnabled = false
-            // Signed by `cargo xtask android` with the key in
-            // ~/.babutela/android.keystore (debug builds use the SDK's).
-            signingConfig = signingConfigs.getByName("debug")
+            // `cargo xtask android` passes ~/.babutela/android.keystore;
+            // without it, the SDK's debug key.
+            signingConfig = signingConfigs.findByName("babu") ?: signingConfigs.getByName("debug")
         }
     }
     compileOptions {

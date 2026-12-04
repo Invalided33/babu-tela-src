@@ -285,6 +285,68 @@ public class MainActivity extends GameActivity {
         return t;
     }
 
+    // ------------------------------------------------------------ updates
+
+    /** This install's versionCode (the app's update.rs). */
+    public long appVersionCode() {
+        try {
+            android.content.pm.PackageInfo info =
+                    getPackageManager().getPackageInfo(getPackageName(), 0);
+            return Build.VERSION.SDK_INT >= 28 ? info.getLongVersionCode() : info.versionCode;
+        } catch (Exception e) {
+            return 0;
+        }
+    }
+
+    /**
+     * Installs a newer APK of this app, downloaded and checked by Rust,
+     * through Android's installer. From Android 12 on, once Babu Tela has
+     * installed itself one time, the next updates go in without asking;
+     * before that Android asks (UpdateReceiver shows its question). The
+     * copy into the installer runs apart, so the screen does not stop.
+     */
+    public boolean installApk(String path) {
+        File apk = new File(path);
+        if (!apk.isFile()) {
+            return false;
+        }
+        new Thread(() -> {
+            try {
+                android.content.pm.PackageInstaller installer =
+                        getPackageManager().getPackageInstaller();
+                android.content.pm.PackageInstaller.SessionParams params =
+                        new android.content.pm.PackageInstaller.SessionParams(
+                                android.content.pm.PackageInstaller.SessionParams.MODE_FULL_INSTALL);
+                params.setAppPackageName(getPackageName());
+                params.setSize(apk.length());
+                if (Build.VERSION.SDK_INT >= 31) {
+                    params.setRequireUserAction(android.content.pm.PackageInstaller
+                            .SessionParams.USER_ACTION_NOT_REQUIRED);
+                }
+                int id = installer.createSession(params);
+                android.content.pm.PackageInstaller.Session session = installer.openSession(id);
+                try (InputStream in = new java.io.FileInputStream(apk);
+                     OutputStream out = session.openWrite("babutela.apk", 0, apk.length())) {
+                    byte[] buf = new byte[1 << 16];
+                    int n;
+                    while ((n = in.read(buf)) > 0) {
+                        out.write(buf, 0, n);
+                    }
+                    session.fsync(out);
+                }
+                Intent status = new Intent(this, UpdateReceiver.class)
+                        .setAction(UpdateReceiver.STATUS);
+                PendingIntent answer = PendingIntent.getBroadcast(this, id, status,
+                        PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_MUTABLE);
+                session.commit(answer.getIntentSender());
+                session.close();
+            } catch (Exception e) {
+                android.util.Log.w("babutela", "installApk: " + e);
+            }
+        }, "atualizar").start();
+        return true;
+    }
+
     /** Android's document picker; the answer goes to filesPicked. */
     public void pickFiles(String mimes, boolean many) {
         runOnUiThread(() -> {

@@ -6,7 +6,7 @@
 //! The interface is the same egui as on Windows, drawn by wgpu through
 //! Vulkan: no WebView anywhere.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -182,6 +182,31 @@ pub fn take_launch() -> Option<String> {
 /// an APK made without Firebase's settings (MainActivity.pushToken).
 pub fn push_token() -> Option<String> {
     string_from(jni_str!("pushToken"))
+}
+
+/// This install's versionCode (update.rs).
+pub fn app_version_code() -> Option<u64> {
+    with_activity(|env, activity| {
+        let v = env.call_method(activity, jni_str!("appVersionCode"), jni_sig!("()J"), &[])?;
+        v.j()
+    })
+    .and_then(|c| u64::try_from(c).ok())
+}
+
+/// Hands a downloaded APK to Android's installer (MainActivity.installApk):
+/// whether it took it.
+pub fn install_apk(path: &Path) -> bool {
+    with_activity(|env, activity| {
+        let p = env.new_string(path.to_string_lossy())?;
+        let v = env.call_method(
+            activity,
+            jni_str!("installApk"),
+            jni_sig!("(Ljava/lang/String;)Z"),
+            &[JValue::Object(&p)],
+        )?;
+        v.z()
+    })
+    .unwrap_or(false)
 }
 
 /// The app's Download folder in the shared storage.

@@ -311,7 +311,11 @@ fn follow(ctx: &egui::Context, core: &mut Core) {
             View::Server { channel, .. } => channel.is_some(),
             View::None => false,
         };
-        // The first view (the one the app opens on) stays behind the list.
+        // The first view (the one the app opens on) stays behind the list,
+        // and so do the members (shown by default on the PC).
+        if last.is_none() {
+            core.show_members = false;
+        }
         if chosen && last.is_some() {
             open(ctx, Screen::Chat);
         }

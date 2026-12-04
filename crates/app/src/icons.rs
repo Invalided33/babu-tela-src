@@ -44,6 +44,7 @@ icons! {
     Ban => "ban",
     Camera => "camera",
     Image => "image",
+    Send => "send",
     Bell => "bell",
     BellOff => "bell-off",
     Chat => "chat",

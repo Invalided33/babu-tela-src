@@ -753,6 +753,10 @@ pub struct Core {
     /// and when to look at it next.
     push_token: Option<String>,
     push_check: Option<Instant>,
+    /// The phone installs an update found while it runs once, in the
+    /// background (pump).
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+    update_tried: bool,
     tx: mpsc::Sender<Msg>,
     rx: mpsc::Receiver<Msg>,
     pub shell: Arc<Shell>,
@@ -1200,6 +1204,7 @@ impl Core {
             gw_task: None,
             push_token: None,
             push_check: None,
+            update_tried: false,
             tx,
             rx,
             shell,
@@ -1363,6 +1368,7 @@ impl Core {
         self.media.tick();
         self.giphy.tick();
         self.push_register();
+        self.update_in_background();
         let now = Instant::now();
         self.toasts.retain(|t| t.until > now);
         let mut next: Option<Instant> = self.toasts.iter().map(|t| t.until).min();
@@ -1428,6 +1434,22 @@ impl Core {
                 self.direct_send = files.iter().any(|f| f.direct);
             }
             self.files = files;
+        }
+    }
+
+    /// On the phone, an update that came down while the app ran goes in
+    /// once the app is out of sight and out of a call: Android closes the
+    /// app to replace it, which nobody then sees.
+    fn update_in_background(&mut self) {
+        #[cfg(target_os = "android")]
+        if self.update_ready.is_some()
+            && !self.update_tried
+            && matches!(self.gate, Gate::Open)
+            && !crate::android::in_front()
+            && self.voice.channel_id().is_none()
+        {
+            self.update_tried = true;
+            self.install_update();
         }
     }
 
@@ -2660,7 +2682,13 @@ impl Core {
             v = wanted;
         }
         if !self.valid_view(v) {
-            v = self.prefs.view.unwrap_or(View::None);
+            // The phone opens on the conversations, as Discord's app does;
+            // the PC goes back to where it was.
+            v = if crate::ui::mobile::on() {
+                View::HOME
+            } else {
+                self.prefs.view.unwrap_or(View::None)
+            };
         }
         if !self.valid_view(v) {
             v = match self.servers.first() {
@@ -4746,6 +4774,11 @@ impl Core {
         if !crate::update::apply(&dir, p, window) {
             return false;
         }
+        // On the phone Android closes the app itself to replace it (or asks
+        // first, over it): until then it goes on.
+        if crate::ui::mobile::on() {
+            return false;
+        }
         self.quit();
         true
     }
@@ -4755,7 +4788,9 @@ impl Core {
         let dir = crate::update::dir(&self.shell);
         let started =
             crate::update::pending(&dir).is_some_and(|p| crate::update::apply(&dir, p, true));
-        if started {
+        if started && crate::ui::mobile::on() {
+            // Android takes it from here (update.rs).
+        } else if started {
             self.quit();
         } else {
             self.handle(Msg::Update(UpdateNews::Gone));

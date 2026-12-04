@@ -26,7 +26,7 @@ const TARGETS: [(&str, &str); 2] = [
 ];
 
 const HELP: &str = "\
-Uso: cargo xtask android [--emulador | --celular] [--instalar]
+Uso: cargo xtask android [--emulador | --celular] [--instalar] [--publicar]
 
   Gera build/android/Babu Tela.apk, para celulares (ARM) e para o emulador
   (x86_64).
@@ -35,16 +35,21 @@ Uso: cargo xtask android [--emulador | --celular] [--instalar]
   --celular    só para celulares
   --instalar   instala no aparelho conectado (ou no emulador aberto) pelo
                adb e abre o app
+  --publicar   publica o APK (celular e emulador) na release \"android\" do
+               GitHub do repositório origin: os apps instalados se
+               atualizam sozinhos a partir dela
 ";
 
 pub fn run_cmd(args: &[String]) -> Result {
     let mut targets: Vec<(&str, &str)> = TARGETS.to_vec();
     let mut install = false;
+    let mut publish = false;
     for a in args {
         match a.as_str() {
             "--emulador" => targets.retain(|(_, abi)| *abi == "x86_64"),
             "--celular" => targets.retain(|(_, abi)| *abi == "arm64-v8a"),
             "--instalar" => install = true,
+            "--publicar" => publish = true,
             "-h" | "--help" | "ajuda" => {
                 print!("{HELP}");
                 return Ok(());
@@ -52,11 +57,28 @@ pub fn run_cmd(args: &[String]) -> Result {
             other => fail!("opção desconhecida: {other}\n\n{HELP}"),
         }
     }
+    if publish && targets.len() != TARGETS.len() {
+        fail!("--publicar leva o APK inteiro (celular e emulador): tire --emulador/--celular.");
+    }
     let sdk = sdk()?;
     let ndk = ndk(&sdk)?;
     let java = java_home(&sdk)?;
     let gradle = gradle(&sdk)?;
     let path = path_with_ninja()?;
+    let version = env!("CARGO_PKG_VERSION");
+    // Where the app looks for its updates, and which build this is: the
+    // one published for this version (a local build is the same build),
+    // or the next one when publishing.
+    let repo = github_repo();
+    let published = repo.as_deref().and_then(published_build);
+    let build = match published {
+        Some((v, b)) if v == version => b + u64::from(publish),
+        _ => u64::from(publish),
+    };
+    if publish && repo.is_none() {
+        fail!("--publicar precisa do remoto git \"origin\" no GitHub.");
+    }
+    let keystore = keystore(&java)?;
     let apk_dir = root().join("crates/android/apk");
     let libs = apk_dir.join("app/src/main/jniLibs");
     let _ = std::fs::remove_dir_all(&libs);
@@ -68,6 +90,10 @@ pub fn run_cmd(args: &[String]) -> Result {
         let upper = under.to_uppercase();
         let clang = bin.join(format!("{target}{API}-clang.cmd"));
         let mut cmd = cargo();
+        match &repo {
+            Some(r) => cmd.env("BABUTELA_APK_REPO", r),
+            None => cmd.env_remove("BABUTELA_APK_REPO"),
+        };
         cmd.current_dir(root())
             .env("PATH", &path)
             .env("ANDROID_NDK_HOME", &ndk)
@@ -110,8 +136,7 @@ pub fn run_cmd(args: &[String]) -> Result {
     }
 
     firebase(&apk_dir)?;
-    println!("== APK");
-    let version = env!("CARGO_PKG_VERSION");
+    println!("== APK {version} (build {build})");
     let mut cmd = Command::new(&gradle);
     cmd.current_dir(&apk_dir)
         .env("JAVA_HOME", &java)
@@ -121,6 +146,13 @@ pub fn run_cmd(args: &[String]) -> Result {
             "-q",
             "assembleRelease",
             &format!("-PbabuVersion={version}"),
+            &format!("-PbabuBuild={build}"),
+            &format!(
+                "-PbabuKeystore={}",
+                keystore.display().to_string().replace('\\', "/")
+            ),
+            &format!("-PbabuKeystorePass={KEYSTORE_PASS}"),
+            &format!("-PbabuKeyAlias={KEY_ALIAS}"),
         ]);
     run(&mut cmd, "o Gradle")?;
     let built = apk_dir.join("app/build/outputs/apk/release/app-release.apk");
@@ -148,6 +180,132 @@ pub fn run_cmd(args: &[String]) -> Result {
             "abrir o app",
         )?;
     }
+    if publish && let Some(repo) = &repo {
+        publish_apk(repo, &apk, version, build)?;
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------- updates
+
+/// The key every APK is signed with, kept with the update key in
+/// %USERPROFILE%\.babutela. The first time it is a copy of the SDK's debug
+/// key, the one the APKs made before had: the apps already installed keep
+/// updating. Lost, no installed app takes an update again (Android wants
+/// the same key): keep a copy of that folder.
+const KEYSTORE_PASS: &str = "android";
+const KEY_ALIAS: &str = "androiddebugkey";
+
+fn keystore(java: &Path) -> Result<PathBuf> {
+    let home = std::env::var_os("USERPROFILE").map_or_else(|| PathBuf::from("."), PathBuf::from);
+    let ours = home.join(".babutela").join("android.keystore");
+    if ours.exists() {
+        return Ok(ours);
+    }
+    std::fs::create_dir_all(ours.parent().unwrap_or(&home))?;
+    let debug = home.join(".android").join("debug.keystore");
+    if debug.exists() {
+        std::fs::copy(&debug, &ours)?;
+        println!(
+            "== chave do APK: {} (cópia da chave de depuração do SDK)",
+            ours.display()
+        );
+        return Ok(ours);
+    }
+    run(
+        Command::new(java.join("bin/keytool.exe")).args([
+            "-genkeypair",
+            "-keystore",
+            &ours.to_string_lossy(),
+            "-storepass",
+            KEYSTORE_PASS,
+            "-keypass",
+            KEYSTORE_PASS,
+            "-alias",
+            KEY_ALIAS,
+            "-keyalg",
+            "RSA",
+            "-keysize",
+            "2048",
+            "-validity",
+            "10000",
+            "-dname",
+            "CN=Babu Tela",
+        ]),
+        "criar a chave do APK",
+    )?;
+    println!("== chave do APK criada: {}", ours.display());
+    Ok(ours)
+}
+
+/// "owner/repo" of the git remote `origin`, when it is on GitHub.
+fn github_repo() -> Option<String> {
+    let url = output(
+        Command::new("git")
+            .current_dir(root())
+            .args(["remote", "get-url", "origin"]),
+    )?;
+    let url = url.trim();
+    let rest = url
+        .strip_prefix("https://github.com/")
+        .or_else(|| url.strip_prefix("git@github.com:"))?;
+    let repo = rest.trim_end_matches('/').trim_end_matches(".git");
+    (repo.split('/').count() == 2).then(|| repo.to_owned())
+}
+
+/// The version and build of the APK published now, from its apk.json.
+fn published_build(repo: &str) -> Option<(String, u64)> {
+    let text = output(Command::new("gh").args([
+        "release", "download", "android", "-R", repo, "-p", "apk.json", "-O", "-",
+    ]))?;
+    let v: serde_json::Value = serde_json::from_str(&text).ok()?;
+    Some((v["version"].as_str()?.to_owned(), v["build"].as_u64()?))
+}
+
+/// Puts the APK and its apk.json in the release `android` (made the first
+/// time), the APK first: an apk.json never names a file not there yet.
+fn publish_apk(repo: &str, apk: &Path, version: &str, build: u64) -> Result {
+    const FILE: &str = "Babu-Tela.apk";
+    let dir = apk.parent().unwrap_or(Path::new("."));
+    let upload = dir.join(FILE);
+    std::fs::copy(apk, &upload)?;
+    let sha = crate::sigv4::sha256_hex(&std::fs::read(&upload)?);
+    let info = dir.join("apk.json");
+    std::fs::write(
+        &info,
+        serde_json::json!({ "version": version, "build": build, "file": FILE, "sha256": sha })
+            .to_string(),
+    )?;
+    println!("== Publicando {version} (build {build}) em github.com/{repo}");
+    let exists =
+        output(Command::new("gh").args(["release", "view", "android", "-R", repo])).is_some();
+    if !exists {
+        run(
+            Command::new("gh").args([
+                "release",
+                "create",
+                "android",
+                "-R",
+                repo,
+                "--title",
+                "Babu Tela para Android",
+                "--notes",
+                "O APK mais novo do Babu Tela. Os apps instalados se atualizam sozinhos a \
+                 partir daqui (cargo xtask android --publicar).",
+                "--latest=false",
+            ]),
+            "criar a release android no GitHub",
+        )?;
+    }
+    for file in [&upload, &info] {
+        run(
+            Command::new("gh")
+                .args(["release", "upload", "android", "-R", repo, "--clobber"])
+                .arg(file),
+            "enviar o APK para o GitHub",
+        )?;
+    }
+    println!("Publicado: os celulares se atualizam ao abrir o app.");
     Ok(())
 }
 

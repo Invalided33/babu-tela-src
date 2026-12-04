@@ -316,6 +316,7 @@
   "chat.attach_file": "Attach file",
   "chat.giphy_stickers": "GIPHY stickers",
   "chat.emoji": "Emoji",
+  "chat.send": "Send",
 
   "chat.send_direct": "Send directly",
   "chat.send_direct_on": "doesn't go to the server: whoever downloads gets it from your PC, while you're online",

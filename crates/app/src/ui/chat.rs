@@ -670,6 +670,11 @@ fn composer(
             if resp.has_focus() {
                 send = ui.input(|i| i.key_pressed(Key::Enter) && !i.modifiers.shift);
             }
+            // The phone's send button: the keyboard stays up for the next one.
+            if row.send.as_ref().is_some_and(Response::clicked) {
+                send = true;
+                resp.request_focus();
+            }
             if row.attach.as_ref().is_some_and(Response::clicked) {
                 if super::mobile::on() {
                     // The phone asks first: a photo, the camera or a file.
@@ -1051,6 +1056,8 @@ struct Line {
     text: Response,
     sticker: Option<Response>,
     emoji: Response,
+    /// The phone's send button (on the PC, Enter sends).
+    send: Option<Response>,
 }
 
 /// The attach button, the message being written, the sticker button (when
@@ -1080,8 +1087,11 @@ fn input_line(
         .show(ui, |ui| {
             let full = ui.available_rect_before_wrap();
             let left = if may_attach { BUTTON + GAP } else { 0.0 };
-            // The sticker and emoji buttons sit side by side.
-            let right = if stickers { 2.0 * BUTTON } else { BUTTON };
+            // The sticker and emoji buttons sit side by side, and on the
+            // phone the send button after them.
+            let phone = super::mobile::on();
+            let right = if stickers { 2.0 * BUTTON } else { BUTTON }
+                + if phone { BUTTON + GAP } else { 0.0 };
             let width = (full.width() - left - GAP - right).max(40.0);
             let edit = TextEdit::multiline(draft)
                 .id(id)
@@ -1115,11 +1125,13 @@ fn input_line(
                 .inner;
             let height = column.min_rect().height().max(BUTTON);
             let bottom = full.top() + height;
-            let button = |ui: &mut Ui, x: f32, icon: Icon, tip: &str| {
+            let styled = |ui: &mut Ui, x: f32, icon: Icon, style: Ib, tip: &str| {
                 let rect = Rect::from_min_size(pos2(x, bottom - BUTTON), Vec2::splat(BUTTON));
                 let mut at = ui.new_child(egui::UiBuilder::new().max_rect(rect));
-                widgets::icon_button(&mut at, icon, BUTTON, Ib::Bare, tip)
+                widgets::icon_button(&mut at, icon, BUTTON, style, tip)
             };
+            let button =
+                |ui: &mut Ui, x: f32, icon: Icon, tip: &str| styled(ui, x, icon, Ib::Bare, tip);
             let attach =
                 may_attach.then(|| button(ui, full.left(), Icon::Clip, t!("chat.attach_file")));
             let mut x = full.left() + left + width + GAP;
@@ -1129,12 +1141,19 @@ fn input_line(
                 b
             });
             let emoji = button(ui, x, Icon::Smile, t!("chat.emoji"));
+            // Lit while there is something to send.
+            let ready = !draft.trim().is_empty();
+            let send = phone.then(|| {
+                let style = if ready { Ib::On } else { Ib::Bare };
+                styled(ui, x + BUTTON + GAP, Icon::Send, style, t!("chat.send"))
+            });
             ui.advance_cursor_after_rect(Rect::from_min_max(full.min, pos2(full.right(), bottom)));
             Line {
                 attach,
                 text,
                 sticker,
                 emoji,
+                send,
             }
         })
         .inner
