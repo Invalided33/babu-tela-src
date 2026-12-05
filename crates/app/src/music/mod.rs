@@ -11,7 +11,9 @@
 //! before it goes out, `m-volume`), and each one's own, on this PC only
 //! (the speaker turns down the DJ's sound, voice/audio.rs `music_volume`).
 
+pub mod catalog;
 pub mod extractor;
+pub mod innertube;
 pub mod queue;
 pub mod stream;
 pub mod ytdlp;
@@ -99,7 +101,33 @@ pub struct Music {
 
     /// How long the last song added here took (for the tests' report).
     timing: Mutex<Timing>,
+
+    /// The last search by name (the music modal's results).
+    search: Mutex<Search>,
     ctx: egui::Context,
+}
+
+/// A search by name and what it found, for the music modal.
+#[derive(Clone, Default)]
+pub struct Search {
+    /// What was searched for.
+    pub query: String,
+    /// Waiting for Deezer.
+    pub busy: bool,
+    pub found: Vec<catalog::Found>,
+    /// Why nothing came (shown under the field).
+    pub error: Option<String>,
+    /// Bumped with each search: a slow answer to an older one is dropped.
+    turn: u64,
+}
+
+/// Where a song added on this PC comes from.
+enum Source {
+    /// A pasted link.
+    Link(String),
+    /// A song picked in the search: its YouTube video is looked up first,
+    /// and the queue shows the catalog's title and artist.
+    Found(catalog::Found),
 }
 
 /// How long the last song added on this PC took, in milliseconds from the
@@ -146,6 +174,7 @@ impl Music {
             tickets: AtomicU64::new(0),
             order: tokio::sync::watch::Sender::new(0),
             timing: Mutex::new(Timing::default()),
+            search: Mutex::new(Search::default()),
             ctx,
         })
     }
@@ -258,13 +287,23 @@ impl Music {
     /// everyone (and adds it locally). Several links can be read at once;
     /// they go into the queue in the order they were pasted.
     pub fn add_url(self: &Arc<Music>, url: String, by_name: String) {
+        if extractor::classify(&url).is_none() {
+            (self.toast)(crate::t!("music.only_links").into());
+            return;
+        }
+        self.add(Source::Link(url), by_name);
+    }
+
+    /// Puts a song picked in the search in the queue: its video on YouTube
+    /// is found first, then it goes like a pasted link.
+    pub fn add_found(self: &Arc<Music>, found: catalog::Found, by_name: String) {
+        self.add(Source::Found(found), by_name);
+    }
+
+    fn add(self: &Arc<Music>, source: Source, by_name: String) {
         let me = self.me.load(Ordering::Relaxed);
         if me == 0 {
             (self.toast)(crate::t!("music.join_to_play").into());
-            return;
-        }
-        if extractor::classify(&url).is_none() {
-            (self.toast)(crate::t!("music.only_links").into());
             return;
         }
         let call = self.call.load(Ordering::SeqCst);
@@ -274,7 +313,20 @@ impl Music {
         self.ctx.request_repaint();
         let this = self.clone();
         self.rt.spawn(async move {
-            let read = this.read_song(url, by_name, me).await;
+            let read = match source {
+                Source::Link(url) => this.read_song(url, by_name, me).await,
+                Source::Found(f) => {
+                    match innertube::find_video(&f.artist, &f.title, f.duration).await {
+                        Ok(url) => this.read_song(url, by_name, me).await.map(|(mut item, e)| {
+                            // The catalog's names read better than the video's.
+                            item.title = f.title.clone();
+                            item.uploader = Some(f.artist.clone());
+                            (item, e)
+                        }),
+                        Err(e) => Err(e),
+                    }
+                }
+            };
             // The ones pasted before go in first.
             let mut turn = this.order.subscribe();
             let _ = turn.wait_for(|next| *next >= ticket).await;
@@ -310,8 +362,7 @@ impl Music {
         by_name: String,
         me: i64,
     ) -> Result<(Item, extractor::Extracted), String> {
-        let tools = ytdlp::ensure().await?;
-        let extracted = extractor::extract(&url, &tools).await?;
+        let extracted = extractor::extract(&url).await?;
         let item = Item {
             id: format!("{}-{:016x}", me, rand_id()),
             url,
@@ -323,6 +374,58 @@ impl Music {
             by_name,
         };
         Ok((item, extracted))
+    }
+
+    /// Looks songs up by name (Deezer's catalog); the modal shows them from
+    /// [`Music::search_view`]. An empty query clears the results.
+    pub fn search(self: &Arc<Music>, query: String) {
+        let query = query.trim().to_owned();
+        let turn = {
+            let mut s = self.search.lock().unwrap_or_else(PoisonError::into_inner);
+            s.turn += 1;
+            s.query = query.clone();
+            s.error = None;
+            s.busy = !query.is_empty();
+            if query.is_empty() {
+                s.found.clear();
+            }
+            s.turn
+        };
+        self.ctx.request_repaint();
+        if query.is_empty() {
+            return;
+        }
+        let this = self.clone();
+        self.rt.spawn(async move {
+            let result = catalog::search(&query).await;
+            let mut s = this.search.lock().unwrap_or_else(PoisonError::into_inner);
+            if s.turn != turn {
+                return; // a newer search took its place
+            }
+            s.busy = false;
+            match result {
+                Ok(found) if found.is_empty() => {
+                    s.found.clear();
+                    s.error = Some(crate::t!("music.search_none").to_owned());
+                }
+                Ok(found) => s.found = found,
+                Err(e) => {
+                    crate::logln!("música: busca \"{query}\": {e}");
+                    s.found.clear();
+                    s.error = Some(crate::tf!("music.search_failed", e = e));
+                }
+            }
+            drop(s);
+            this.ctx.request_repaint();
+        });
+    }
+
+    /// The last search and what it found.
+    pub fn search_view(&self) -> Search {
+        self.search
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
     }
 
     /// Puts a song read here in the queue, here and for everyone.
@@ -511,14 +614,6 @@ impl Music {
         // Opus packets ride on it.
         let _ = cmds.send(crate::voice::rtc::Cmd::ScreenAudio(true));
         let handle = self.rt.spawn(async move {
-            let tools = match ytdlp::ensure().await {
-                Ok(t) => t,
-                Err(e) => {
-                    (this.toast)(crate::tf!("music.stopped", e = e));
-                    this.ctx.request_repaint();
-                    return;
-                }
-            };
             // Reuse the extraction `add_url` already paid for: no second
             // yt-dlp run for the same song.
             let cached = this
@@ -528,7 +623,7 @@ impl Music {
                 .remove(&item.id);
             let extracted = match cached {
                 Some(e) => e,
-                None => match extractor::extract(&item.url, &tools).await {
+                None => match extractor::extract(&item.url).await {
                     Ok(e) => e,
                     Err(e) => {
                         (this.toast)(crate::tf!("music.stopped", e = e));
@@ -565,7 +660,7 @@ impl Music {
                 && !stop_for_task.load(Ordering::Relaxed)
             {
                 crate::logln!("música: {e}; lendo o link de novo");
-                played = match extractor::extract_full(&item.url, &tools).await {
+                played = match extractor::extract_slow(&item.url).await {
                     Ok(again) => stream::play(again, pcm_tx.clone(), stop_for_task.clone()).await,
                     Err(e) => Err(e),
                 };

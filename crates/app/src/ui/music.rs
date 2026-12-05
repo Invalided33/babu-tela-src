@@ -1,6 +1,7 @@
-//! The music modal: what is playing now, what comes next, and a field for
-//! a new YouTube or SoundCloud link. Everyone in the call sees the same
-//! queue; whoever added each song is the DJ for it.
+//! The music modal: what is playing now, what comes next, and a field that
+//! takes a YouTube or SoundCloud link, or a song's name to look up (the
+//! results come with their covers, from Deezer's catalog). Everyone in the
+//! call sees the same queue; whoever added each song is the DJ for it.
 
 use egui::{CornerRadius, Frame, Key, Margin, ScrollArea, Sense, Stroke, TextEdit, Ui};
 
@@ -8,7 +9,7 @@ use super::Acts;
 use super::widgets::{self, Button};
 use crate::core::Core;
 use crate::icons::Icon;
-use crate::music::{Item, State, View};
+use crate::music::{Item, Search, State, View, catalog, extractor};
 use crate::theme::{self, *};
 use crate::{t, tf};
 
@@ -219,7 +220,7 @@ fn link_row(
 ) {
     ui.horizontal(|ui| {
         let hint = if in_call {
-            t!("music.link_hint")
+            t!("music.link_or_search_hint")
         } else {
             t!("music.join_to_play")
         };
@@ -239,21 +240,32 @@ fn link_row(
             && !link.trim().is_empty()
             && (ui.input(|i| i.key_pressed(Key::Enter))
                 || resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)));
-        if Button::primary(t!("music.add"))
+        // A link goes in the queue; anything else is a song to look up.
+        let is_link = extractor::classify(link.trim()).is_some();
+        let label = if is_link || link.trim().is_empty() {
+            t!("music.add")
+        } else {
+            t!("music.search")
+        };
+        if Button::primary(label)
             .enabled(in_call && !link.trim().is_empty())
             .show(ui)
             .clicked()
             || submit
         {
-            let name = core
-                .me
-                .as_ref()
-                .map(|m| m.name().to_owned())
-                .unwrap_or_default();
-            let url = std::mem::take(link).trim().to_owned();
-            acts.later(move |c| c.music.add_url(url, name));
+            if is_link {
+                let name = my_name(core);
+                let url = std::mem::take(link).trim().to_owned();
+                acts.later(move |c| c.music.add_url(url, name));
+            } else {
+                let query = link.trim().to_owned();
+                acts.later(move |c| c.music.search(query));
+            }
         }
     });
+    if in_call {
+        results(ui, core, &core.music.search_view(), acts);
+    }
     ui.add_space(2.0);
     match extracting {
         0 => {}
@@ -266,6 +278,118 @@ fn link_row(
             acts.later(Core::close_modal);
         }
     });
+}
+
+fn my_name(core: &Core) -> String {
+    core.me
+        .as_ref()
+        .map(|m| m.name().to_owned())
+        .unwrap_or_default()
+}
+
+/// What the search by name found: one row per song, with its cover, and a
+/// button that puts it in the queue.
+fn results(ui: &mut Ui, core: &Core, search: &Search, acts: &mut Acts) {
+    if search.busy {
+        ui.add_space(4.0);
+        widgets::sub(ui, &tf!("music.search_busy", q = search.query));
+        return;
+    }
+    if let Some(e) = &search.error {
+        ui.add_space(4.0);
+        widgets::sub(ui, e);
+    }
+    if search.found.is_empty() {
+        return;
+    }
+    ui.add_space(6.0);
+    ui.horizontal(|ui| {
+        ui.label(
+            egui::RichText::new(tf!("music.search_results", q = search.query))
+                .font(theme::bold(13.0))
+                .color(TEXT()),
+        );
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if Button::ghost(t!("music.search_clear")).small().show(ui).clicked() {
+                acts.later(|c| c.music.search(String::new()));
+            }
+        });
+    });
+    ui.add_space(4.0);
+    ScrollArea::vertical()
+        .id_salt("music-search")
+        .max_height(240.0)
+        .auto_shrink([false, true])
+        .show(ui, |ui| {
+            for found in &search.found {
+                found_row(ui, core, found, acts);
+            }
+        });
+}
+
+/// Side of a cover in the results, in points.
+const COVER: f32 = 40.0;
+
+fn found_row(ui: &mut Ui, core: &Core, found: &catalog::Found, acts: &mut Acts) {
+    Frame::new()
+        .fill(BG1())
+        .corner_radius(CornerRadius::same(6))
+        .inner_margin(Margin::symmetric(8, 6))
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                let (rect, _) = ui.allocate_exact_size(egui::vec2(COVER, COVER), Sense::hover());
+                match cover_texture(ui, found) {
+                    Some(tex) => {
+                        egui::Image::new((tex.id(), rect.size()))
+                            .corner_radius(CornerRadius::same(4))
+                            .paint_at(ui, rect);
+                    }
+                    None => {
+                        ui.painter().rect_filled(rect, CornerRadius::same(4), BG0());
+                    }
+                }
+                ui.add_space(4.0);
+                ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing.y = 1.0;
+                    ui.set_width(ui.available_width() - 44.0);
+                    widgets::ellipsis(ui, &found.title, theme::body(), TEXT());
+                    let mut sub = found.artist.clone();
+                    if !found.album.is_empty() && found.album != found.title {
+                        sub.push_str(" · ");
+                        sub.push_str(&found.album);
+                    }
+                    if found.duration > 0 {
+                        sub.push_str(" · ");
+                        sub.push_str(&format_time(found.duration));
+                    }
+                    widgets::ellipsis(ui, &sub, theme::tiny(), MUTED());
+                });
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if widgets::icon_button(ui, Icon::Plus, 28.0, widgets::Ib::Bare, t!("music.add_to_queue"))
+                        .clicked()
+                    {
+                        let name = my_name(core);
+                        let song = found.clone();
+                        acts.later(move |c| c.music.add_found(song, name));
+                    }
+                });
+            });
+        });
+    ui.add_space(4.0);
+}
+
+/// The cover as a texture, made once and kept in egui's memory by its URL.
+fn cover_texture(ui: &Ui, found: &catalog::Found) -> Option<egui::TextureHandle> {
+    let (url, img) = (found.cover_url.as_ref()?, found.cover.as_ref()?);
+    let id = egui::Id::unique(("music-cover", url));
+    if let Some(tex) = ui.ctx().data(|d| d.get_temp::<egui::TextureHandle>(id)) {
+        return Some(tex);
+    }
+    let tex = ui
+        .ctx()
+        .load_texture(format!("music-cover-{url}"), (**img).clone(), egui::TextureOptions::LINEAR);
+    ui.ctx().data_mut(|d| d.insert_temp(id, tex.clone()));
+    Some(tex)
 }
 
 fn subtitle_for(item: &Item) -> String {

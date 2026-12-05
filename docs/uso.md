@@ -87,8 +87,8 @@ A voz e o som compartilhado usam faixas Opus separadas. O vídeo usa H.264 e, no
 
 ## Música na chamada
 
-1. Entre em uma chamada e abra **Música**, no botão da nota musical. Na primeira abertura, o app prepara duas ferramentas baixadas do GitHub, yt-dlp e QuickJS-NG.
-2. Cole um link de YouTube, YouTube Music, youtu.be ou SoundCloud e clique em **Adicionar**. Você pode adicionar mais links enquanto os anteriores estão em **Buscando…**. Os links enviados pelo mesmo PC entram na ordem em que foram adicionados.
+1. Entre em uma chamada e abra **Música**, no botão da nota musical. Na primeira abertura, o app prepara duas ferramentas baixadas do GitHub, yt-dlp e QuickJS-NG, que ficam de reserva.
+2. Digite o nome de uma música ou de um artista e clique em **Buscar**. Os resultados aparecem com a capa do álbum; o **+** põe a música na fila. Também dá para colar um link de YouTube, YouTube Music, youtu.be ou SoundCloud e clicar em **Adicionar**. Você pode adicionar mais músicas enquanto as anteriores estão em **Buscando…**. As enviadas pelo mesmo PC entram na ordem em que foram adicionadas.
 3. Use **Pausar**, **Tocar** ou **Pular** para controlar a faixa atual. A lixeira retira uma faixa da fila. Qualquer participante pode usar esses controles. Quem adicionou a faixa atua como DJ e seu PC envia o áudio estéreo pela chamada. Se essa pessoa sair, suas faixas saem da fila. O próximo participante com uma faixa na fila assume a reprodução.
 
 | Controle | Efeito |
@@ -96,7 +96,7 @@ A voz e o som compartilhado usam faixas Opus separadas. O vídeo usa H.264 e, no
 | **Volume para todos** (0 a 100%) | Altera o nível da música enviada pelo DJ. Quem entrar depois recebe o ajuste junto com o estado da fila. |
 | **Volume só para mim** (0 a 200%) | Ajusta a reprodução neste PC e fica salvo para as próximas chamadas. Enquanto a música toca, o som da tela compartilhada pelo DJ também recebe esse ajuste, pois ambos chegam pela mesma faixa. |
 
-O servidor do Babu Tela não armazena as músicas nem a fila. O DJ obtém a mídia pela conexão do próprio PC e envia o áudio aos demais. A fila termina quando a última pessoa sai. A disponibilidade depende do serviço de origem. Se o YouTube exigir login, o yt-dlp tenta usar os cookies de sessão dos navegadores compatíveis no PC do DJ. O guia de privacidade explica quais conexões usam o Tor. [Privacidade da música e do login](privacidade.md#ip-tor-e-serviços-externos)
+O servidor do Babu Tela não armazena as músicas nem a fila. O DJ obtém a mídia pela conexão do próprio PC e envia o áudio aos demais. A fila termina quando a última pessoa sai. A disponibilidade depende do serviço de origem. O áudio do YouTube é lido pelo próprio app, sem o yt-dlp. Se o YouTube recusar esse caminho, o app passa para o yt-dlp; se o YouTube exigir login, o yt-dlp tenta usar os cookies de sessão dos navegadores compatíveis no PC do DJ. O guia de privacidade explica quais conexões usam o Tor. [Privacidade da música e do login](privacidade.md#ip-tor-e-serviços-externos)
 
 As ferramentas ficam em `%USERPROFILE%\.babutela\yt-dlp`. O app confere o SHA-256 do pacote do yt-dlp com o publicado na mesma release e o SHA-256 do QuickJS-NG com o valor fixado no código. Ao usar o recurso, verifica a versão do yt-dlp com intervalo de 24 horas e pode aproveitar a cópia instalada se a consulta ao GitHub falhar. [Fila, extração e reprodução](../crates/app/src/music)
 
