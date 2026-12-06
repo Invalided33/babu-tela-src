@@ -257,6 +257,28 @@ pub fn sidebar(ui: &mut Ui, core: &mut Core, acts: &mut Acts) {
             )
             .show(ui, |ui| voice_panel(ui, core, acts));
     }
+    {
+        // The music (of the call, or this PC's alone), above the call: its
+        // controls stay at hand; the search and the queue are in the music
+        // window.
+        Panel::bottom("music-panel")
+            .resizable(false)
+            .show_separator_line(false)
+            .frame(
+                Frame::new()
+                    .fill(BG2())
+                    .inner_margin(Margin::symmetric(12, 10)),
+            )
+            .show(ui, |ui| {
+                let top = ui.max_rect().top() - 10.0;
+                ui.painter().hline(
+                    ui.max_rect().x_range().expand(12.0),
+                    top,
+                    Stroke::new(1.0, BG0()),
+                );
+                super::music::mini_player(ui, core, acts)
+            });
+    }
     Panel::top("side-head")
         .exact_size(HEAD_H)
         .resizable(false)

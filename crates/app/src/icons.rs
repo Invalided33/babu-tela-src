@@ -40,6 +40,18 @@ macro_rules! icons {
 }
 
 icons! {
+    Heart => "heart",
+    HeartOn => "heart-on",
+    Home => "home",
+    Library => "library",
+    ListMusic => "list-music",
+    Music => "music",
+    Next => "skip-forward",
+    Prev => "skip-back",
+    Radio => "radio",
+    Repeat => "repeat",
+    RepeatOne => "repeat-one",
+    Shuffle => "shuffle",
     Arrow => "arrow",
     Ban => "ban",
     Bell => "bell",

@@ -6,7 +6,11 @@
 //! Only links whose hostname matches the small list below are even tried,
 //! so the yt-dlp process never gets to open an arbitrary address.
 //!
-//! YouTube is read the fast way first: as YouTube's visionOS app, whose
+//! YouTube is read in Rust first (innertube.rs, the way the Cyborg Music
+//! app plays): no yt-dlp to download or start, under a second. When
+//! YouTube refuses it, yt-dlp is downloaded (the first time) and asked.
+//!
+//! yt-dlp reads YouTube the fast way first: as YouTube's visionOS app, whose
 //! audio needs no JavaScript challenge solved and no ad waited out. yt-dlp's
 //! own choice of apps, tried next, takes about 12 s here (7 of them solving
 //! the challenge in QuickJS, and the audio then only plays after the ad
@@ -21,7 +25,8 @@ use std::time::Duration;
 use serde_json::Value;
 use tokio::process::Command;
 
-use super::ytdlp::{RUNNING, Tools};
+use super::innertube;
+use super::ytdlp::{self, RUNNING, Tools};
 
 /// The hostnames links may name.
 const HOSTS: &[&str] = &[
@@ -136,10 +141,19 @@ pub fn classify(link: &str) -> Option<Service> {
     }
 }
 
-/// Runs yt-dlp in `-J` (one JSON out) and picks the audio format out of
-/// what came back: the fast way first for YouTube, then [`extract_full`].
-pub async fn extract(link: &str, tools: &Tools) -> Result<Extracted, String> {
+/// Reads a link: YouTube in Rust first ([`innertube::extract`]); then
+/// yt-dlp in `-J` (one JSON out), the fast way first for YouTube, then
+/// [`extract_full`]. yt-dlp is only fetched when it is needed.
+pub async fn extract(link: &str) -> Result<Extracted, String> {
     let service = classify(link).ok_or_else(|| crate::t!("music.only_links").to_owned())?;
+    if service == Service::YouTube {
+        match innertube::extract(link).await {
+            Ok(found) => return Ok(found),
+            Err(e) => crate::logln!("música: o YouTube em Rust não serviu ({e}); indo pelo yt-dlp"),
+        }
+    }
+    let tools = ytdlp::ensure().await?;
+    let tools = &tools;
     if service == Service::YouTube {
         match run_ytdlp(tools, link, Way::Fast, None).await {
             Ok(r) if r.ok => match parse(service, &r.stdout, true) {
@@ -154,6 +168,12 @@ pub async fn extract(link: &str, tools: &Tools) -> Result<Extracted, String> {
         }
     }
     extract_full(link, tools).await
+}
+
+/// yt-dlp's own way, fetching yt-dlp first if this PC does not have it.
+pub async fn extract_slow(link: &str) -> Result<Extracted, String> {
+    let tools = ytdlp::ensure().await?;
+    extract_full(link, &tools).await
 }
 
 /// yt-dlp's own way. YouTube asking for a sign-in means the fallback

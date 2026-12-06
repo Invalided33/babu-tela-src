@@ -1684,6 +1684,91 @@ impl ScreenEncoder {
     }
 }
 
+/// How long after the last bit of music the PC's sound goes out on its
+/// own again (a pause, the end of the queue).
+const MUSIC_HOLD: Duration = Duration::from_millis(150);
+
+/// The most of the PC's sound kept waiting to be mixed into the music:
+/// 100 ms of stereo.
+const PC_WAITING: usize = 2 * FRAME * 5;
+
+/// The one sound of my screen in a call: the PC's (with a screen share)
+/// and the music I put on go out through the same encoder, on one clock.
+/// Two encoders on the one track sent packets the other side could not
+/// put in order (each on a clock of its own, from an Opus state of its
+/// own), and the music crackled for everyone while a screen was shared.
+/// While the music plays, the PC's sound is mixed into it.
+pub struct ScreenSound {
+    state: Mutex<ScreenMix>,
+}
+
+struct ScreenMix {
+    /// None if Opus would not start (already in the log).
+    encoder: Option<ScreenEncoder>,
+    /// When the last 10 ms of music came.
+    music_at: Option<Instant>,
+    /// The PC's sound waiting for the next bit of music.
+    pc: VecDeque<f32>,
+}
+
+impl ScreenSound {
+    pub fn new(packets: UnboundedSender<Packet>) -> ScreenSound {
+        let encoder = match ScreenEncoder::new(packets) {
+            Ok(e) => Some(e),
+            Err(e) => {
+                crate::logln!("som da tela: {e}");
+                None
+            }
+        };
+        ScreenSound {
+            state: Mutex::new(ScreenMix {
+                encoder,
+                music_at: None,
+                pc: VecDeque::new(),
+            }),
+        }
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, ScreenMix> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The PC's sound (48 kHz stereo, interleaved) as Windows played it,
+    /// handed over at `now`.
+    pub fn pc(&self, pcm: &[f32], now: Instant) {
+        let mut s = self.lock();
+        let music = s
+            .music_at
+            .is_some_and(|t| now.saturating_duration_since(t) < MUSIC_HOLD);
+        if music {
+            s.pc.extend(pcm.iter().copied());
+            let over = s.pc.len().saturating_sub(PC_WAITING);
+            s.pc.drain(..over);
+            return;
+        }
+        s.music_at = None;
+        s.pc.clear();
+        if let Some(encoder) = &mut s.encoder {
+            encoder.feed(pcm, now);
+        }
+    }
+
+    /// 10 ms of the music (48 kHz stereo, interleaved), at `now`: the PC's
+    /// sound waiting goes out with it.
+    pub fn music(&self, pcm: &[f32], now: Instant) {
+        let mut s = self.lock();
+        s.music_at = Some(now);
+        let n = pcm.len().min(s.pc.len());
+        let mut mixed = pcm.to_vec();
+        for (m, p) in mixed.iter_mut().zip(s.pc.drain(..n)) {
+            *m = (*m + p).clamp(-1.0, 1.0);
+        }
+        if let Some(encoder) = &mut s.encoder {
+            encoder.feed(&mixed, now);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1999,6 +2084,43 @@ mod tests {
             "{:?}",
             &mono[..2]
         );
+    }
+
+    #[test]
+    fn the_music_and_the_pcs_sound_go_out_as_one_stream() {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let sound = ScreenSound::new(tx);
+        let start = Instant::now();
+        let tone = |amp: f32| -> Vec<f32> {
+            (0..480)
+                .flat_map(|i| {
+                    let s = (i as f32 * 440.0 * std::f32::consts::TAU / RATE as f32).sin();
+                    [amp * s, amp * s]
+                })
+                .collect()
+        };
+        // 200 ms of music and of the PC's sound at once, 10 ms at a time.
+        for i in 0..20 {
+            let now = start + Duration::from_millis(10 * i);
+            sound.pc(&tone(0.2), now);
+            sound.music(&tone(0.3), now);
+        }
+        let packets: Vec<Packet> = std::iter::from_fn(|| rx.try_recv().ok()).collect();
+        // One stream: 10 packets of 20 ms, each right after the last on the
+        // clock (two encoders made 20, on two clocks from zero).
+        assert_eq!(packets.len(), 10, "{}", packets.len());
+        for w in packets.windows(2) {
+            assert_eq!(w[1].timestamp.wrapping_sub(w[0].timestamp), FRAME as u32);
+        }
+        // With the music stopped, the PC's sound goes out on its own, on
+        // the same clock.
+        let later = start + Duration::from_millis(600);
+        for i in 0..10 {
+            sound.pc(&tone(0.2), later + Duration::from_millis(10 * i));
+        }
+        let after: Vec<Packet> = std::iter::from_fn(|| rx.try_recv().ok()).collect();
+        assert_eq!(after.len(), 5);
+        assert!(after[0].timestamp.wrapping_sub(packets[9].timestamp) > FRAME as u32);
     }
 
     #[test]

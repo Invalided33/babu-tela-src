@@ -515,6 +515,7 @@ impl Smoke {
         let mut music = core.music.report();
         let (level, from) = core.voice.music_level();
         music["mine"] = json!(core.music_volume());
+        music["window"] = json!(core.music_window);
         music["level"] = json!(level);
         music["from"] = json!(from);
         music
@@ -708,6 +709,93 @@ impl Smoke {
                 core.set_theme(rgb(base), rgb(accent));
             }
             ("open", "music") => core.open_music(),
+            // musica-ir:artista:<id>, album:<id> or busca:<text>: a page of
+            // the music window.
+            ("musica-ir", page) => {
+                use crate::ui::music::Screen;
+                let (kind, value) = page.split_once(':').unwrap_or((page, ""));
+                let id = value.parse::<u64>().unwrap_or(0);
+                match kind {
+                    "artista" => core.music_ui.go(Screen::Artist(id)),
+                    "album" => core.music_ui.go(Screen::Album(id)),
+                    "playlist" => core.music_ui.go(Screen::Playlist(id)),
+                    "busca" => core.music_ui.go(Screen::Search(value.to_owned())),
+                    "curtidas" => core.music_ui.go(Screen::Liked),
+                    "perfil" => core.music_ui.go(Screen::Profile),
+                    "emalta" => core.music_ui.go(Screen::Charts),
+                    "buscar" => core.music_ui.go(Screen::Browse),
+                    "genero" => core.music_ui.go(Screen::Genre(id)),
+                    "letra" => core.music_ui.go(Screen::Lyrics),
+                    "artistas" => core.music_ui.go(Screen::Artists),
+                    _ => core.music_ui.go(Screen::Home),
+                }
+            }
+            // musica-digitar:<text>: typed in the music window's field (the
+            // suggestions open under it); with nothing, the field takes the
+            // keyboard empty and the recent searches show.
+            ("musica-digitar", text) => {
+                core.music_field = text.to_owned();
+                core.music_focus = true;
+                if text.is_empty() {
+                    core.music_ui.show_recent();
+                } else {
+                    core.music_suggest_open = true;
+                    core.music.suggest(text);
+                }
+            }
+            // musica-flow:<mood>: a Flow tile clicked.
+            ("musica-flow", mood) => {
+                if let Some(m) = crate::music::catalog::MOODS.iter().find(|m| m.key == mood) {
+                    let name = core
+                        .me
+                        .as_ref()
+                        .map(|m| m.name().to_owned())
+                        .unwrap_or_default();
+                    core.music.start_flow(m, name);
+                }
+            }
+            // musica-arrastar: the last song of the queue held, as a drag
+            // does, so the picture shows the line where it would go.
+            ("musica-arrastar", _) => {
+                let last = core.music.view().items.back().map(|i| i.id.clone());
+                core.music_ui.hold_in_queue(last);
+            }
+            // musica-youtube:<browser>: "Conectar YouTube" (auto: the first
+            // browser that works).
+            ("musica-youtube", b) => {
+                let b = (b != "auto").then(|| b.to_owned());
+                core.music.connect_youtube(b, false);
+            }
+            // musica-pular:<seconds>: the time bar clicked there.
+            ("musica-pular", secs) => core.music.seek(secs.parse().unwrap_or(0.0)),
+            // musica-menu: the menu of the song playing, over the window.
+            ("musica-menu", _) => {
+                if let Some(now) = core.music.now_playing() {
+                    let at = core.ctx.content_rect().center();
+                    core.music_ui
+                        .show_menu(crate::music::Music::found_of(&now), at);
+                }
+            }
+            // musica-busca:<name>: what a search by that name found plays
+            // (as a click on its first song would).
+            ("musica-busca", q) => {
+                let (music, q) = (core.music.clone(), q.to_owned());
+                let name = core
+                    .me
+                    .as_ref()
+                    .map(|m| m.name().to_owned())
+                    .unwrap_or_default();
+                core.rt.spawn(async move {
+                    match crate::music::catalog::search(&q).await {
+                        Ok(r) => music.play_many(
+                            r.tracks.into_iter().take(5).collect(),
+                            crate::music::Place::Now,
+                            name,
+                        ),
+                        Err(e) => crate::logln!("smoke: musica-busca: {e}"),
+                    }
+                });
+            }
             // "Continuar com o Google" on the sign-in card. With
             // BABUTELA_GOOGLE_AUTH_URL, a fake Google answers instead of the
             // browser (google.rs).
@@ -2315,7 +2403,6 @@ fn modal_name(m: &Modal) -> &'static str {
         Modal::ApproveDevice { .. } => "approve-device",
         Modal::NewDevice => "new-device",
         Modal::Security { .. } => "security",
-        Modal::Music { .. } => "music",
         Modal::Task(_) => "task",
     }
 }

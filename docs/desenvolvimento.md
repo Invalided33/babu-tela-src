@@ -119,7 +119,7 @@ Para testar uma conversa, use a sessão de teste em `PROSA_SMOKE_TOKEN` e indiqu
 | Anotações | `anotar:ana`, `ferramenta:rect`, `cor:3`, `arrastar:anotacao`, `desfazer`, `limpar:meus` |
 | Arquivos diretos | `direto:on`, `wait-direto-msg:60`, `baixar:C:\dados`, `pausar-direto`, `continuar-direto`, `wait-direto:60`, `cair` |
 | Colar e copiar | `sem-foco`, `atalho:ctrl+v`, `atalho:ctrl+shift+v`, `wait-colado:30`, `remover-anexo:0`, `copiar-imagem:0`, `wait-copiado:30`, `rclick:imagem:foto.png` |
-| Música | `open:music`, `musica:<link>`, `wait-musica:60`, `volume-todos:65`, `volume-meu:120` |
+| Música | `open:music`, `musica:<link>`, `wait-musica:60`, `volume-todos:65`, `volume-meu:120`, `musica-ir:buscar`, `musica-ir:genero:152`, `musica-ir:letra`, `musica-ir:artistas`, `musica-digitar:mari`, `musica-digitar:`, `musica-flow:calmo`, `musica-arrastar` |
 | Mensagem de voz | `click:gravar-voz`, `click:voz:parar`, `click:voz:ouvir`, `click:voz:onda`, `click:voz:enviar`, `click:voz:apagar`, `click:voz-tocar`, `click:voz-onda`, `responder` |
 | Quadro de tarefas | `criar-quadro:Plano`, `go:tasks`, `wait-quadro:30`, `nova-coluna:Feito`, `nova-tarefa:A fazer:Revisar`, `atribuir:Revisar:beto`, `prazo:Revisar:2026-10-20`, `item:Revisar:Ler`, `concluir-tarefa:Revisar`, `mover-tarefa:Revisar:Feito`, `arrastar-para:tarefa:Revisar>tarefa:Ler`, `abrir-tarefa:Revisar`, `agrupar:prazo`, `minhas-tarefas:on`, `wait-tarefa:Revisar:30`, `click:menu-coluna:Feito`, `click:menu:Renomear`, `click:data:conclusao`, `click:mes:seguinte`, `click:dia:2027-01-15`, `click:rotulos`, `click:nome-rotulo:0`, `click:rotulo:0`, `click:link:Hoje` |
 | Notificações do Windows | `toast`, `activate:first-server`, `central`, `central:clicar`, `central:limpar` |

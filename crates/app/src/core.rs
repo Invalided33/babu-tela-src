@@ -396,11 +396,6 @@ pub enum Modal {
         /// once it has finished.
         incoming: Option<std::sync::mpsc::Receiver<crate::voice::sources::Choice>>,
     },
-    /// Music in the call: the queue, and the field for a new YouTube or
-    /// SoundCloud link.
-    Music {
-        link: String,
-    },
     /// A task of a board, open to see and change (core/tasks.rs).
     Task(Box<tasks::TaskDialog>),
 }
@@ -923,6 +918,16 @@ pub struct Core {
     pub show_members: bool,
     pub modal: Option<Modal>,
     pub modal_focus: bool,
+    /// The music window (over the app, ui/music.rs) is open.
+    pub music_window: bool,
+    /// The artists suggested under its field are showing.
+    pub music_suggest_open: bool,
+    /// What is typed in its field: a link, or a song to look up.
+    pub music_field: String,
+    /// Its field takes the keyboard on the next frame.
+    pub music_focus: bool,
+    /// Where the music window is (its page, back/forward, menus).
+    pub music_ui: crate::ui::music::MusicUi,
     /// For the tests' pictures: scrolls the open dialog down this far on
     /// the next frame.
     pub modal_scroll: Option<f32>,
@@ -1155,7 +1160,10 @@ impl Core {
                 })
             },
             ctx.clone(),
+            Some(sounds.clone()),
         );
+        music.set_personal_volume(prefs.music_volume());
+        music.load_library(&shell.path("musica.json"));
         let mut voice = Voice::new(
             rt.clone(),
             api.clone(),
@@ -1321,6 +1329,11 @@ impl Core {
             show_members: true,
             modal: None,
             modal_focus: false,
+            music_window: false,
+            music_suggest_open: false,
+            music_field: String::new(),
+            music_focus: false,
+            music_ui: Default::default(),
             modal_scroll: None,
             pop: None,
             toasts: Vec::new(),
@@ -3513,14 +3526,20 @@ impl Core {
         self.modal = None;
     }
 
-    /// The music window. The programs that read the links get ready while
-    /// it is open, so the first link pasted does not wait for them.
+    /// The music window, over the app (a click out of it puts it away).
+    /// The programs that read the links get ready while it is open, so the
+    /// first link pasted does not wait for them; Deezer's chart comes for
+    /// its first page.
     pub fn open_music(&mut self) {
-        self.open_modal(Modal::Music {
-            link: String::new(),
-        });
-        self.modal_focus = true;
+        self.music_window = true;
+        self.music_focus = true;
         self.music.prepare();
+        self.music.page(&crate::music::Page::Home);
+    }
+
+    pub fn close_music(&mut self) {
+        self.music_window = false;
+        self.music_suggest_open = false;
     }
 
     /// The picker of screens and windows. Their pictures are taken on a
@@ -4595,6 +4614,7 @@ impl Core {
         let volume = volume.clamp(0.0, 2.0);
         self.prefs.music_volume = ((volume - 1.0).abs() > f32::EPSILON).then_some(volume);
         self.voice.set_music_volume(volume);
+        self.music.set_personal_volume(volume);
         if keep {
             self.save_prefs();
         }

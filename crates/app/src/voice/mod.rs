@@ -133,8 +133,9 @@ struct Call {
     sending: Option<video::Sending>,
     /// Where the microphone's packets go, kept to reopen the devices.
     sound: UnboundedSender<audio::Packet>,
-    /// Where the packets of the PC's sound go while a screen is shared.
-    screen_sound: UnboundedSender<audio::Packet>,
+    /// My screen's one sound: the PC's while a screen is shared, and the
+    /// music I put on, mixed (one encoder, one clock).
+    screen_sound: Arc<audio::ScreenSound>,
     /// Taking that sound, while it goes with the share.
     loopback: Option<loopback::Loopback>,
     /// The open devices; dropping them stops both.
@@ -493,9 +494,10 @@ impl Voice {
         let (cmds, cmd_rx) = unbounded_channel();
         let (pictures, picture_rx) = unbounded_channel();
         let (sound_tx, sound_rx) = unbounded_channel();
-        let (screen_sound, screen_sound_rx) = unbounded_channel();
-        // Music in the call: the Opus encoder it runs writes to the same
-        // screen audio sender; the control-channel messages it posts flow
+        let (screen_sound_tx, screen_sound_rx) = unbounded_channel();
+        let screen_sound = Arc::new(audio::ScreenSound::new(screen_sound_tx));
+        // Music in the call: it goes out through the same screen sound
+        // (mixed with the PC's, one encoder); the control-channel messages it posts flow
         // out over music_out_rx. Giving the music module a clone of `cmds`
         // lets it ask the connections to add the screen audio track as the
         // song starts.
@@ -968,14 +970,8 @@ impl Voice {
         let Some(target) = loopback::Target::of(source) else {
             return;
         };
-        let mut encoder = match audio::ScreenEncoder::new(call.screen_sound.clone()) {
-            Ok(e) => e,
-            Err(e) => {
-                crate::logln!("som da tela: {e}");
-                return;
-            }
-        };
-        match loopback::start(target, move |pcm| encoder.feed(pcm, Instant::now())) {
+        let sound = call.screen_sound.clone();
+        match loopback::start(target, move |pcm| sound.pc(pcm, Instant::now())) {
             Ok(capture) => {
                 call.loopback = Some(capture);
                 let _ = call.cmds.send(rtc::Cmd::ScreenAudio(true));

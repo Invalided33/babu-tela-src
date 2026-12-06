@@ -63,16 +63,20 @@ fn client() -> Result<reqwest::Client, String> {
 /// Plays `track` into `pcm`, cutting out as soon as `stop` fires or `pcm`
 /// is dropped. An error means no sound at all went out (the caller may try
 /// another way); a download that breaks off mid-song ends the song there.
+///
+/// `from` seconds in (a seek): what comes before is decoded and dropped.
 pub async fn play(
     track: Extracted,
     pcm: tokio::sync::mpsc::Sender<Pcm>,
     stop: Arc<AtomicBool>,
+    from: f64,
 ) -> Result<(), String> {
     let ext = track.ext.clone();
+    let skip = (from.max(0.0) * 1000.0 / CHUNK_MS as f64) as usize;
     if track.hls {
         let bytes = fetch_hls(&track.stream_url, &stop).await?;
         let source = Box::new(VecCursor::new(bytes));
-        let decoded = decode_off_thread(source, ext, pcm, stop.clone()).await;
+        let decoded = decode_off_thread(source, ext, pcm, stop.clone(), skip).await;
         return outcome(decoded, None, &stop);
     }
     wait_until(track.available_at, &stop).await;
@@ -86,7 +90,7 @@ pub async fn play(
         // No size given: the old way, the whole file and then the decoder.
         let bytes = fetch_progressive(&client, &url, first.response, &stop).await?;
         let source = Box::new(VecCursor::new(bytes));
-        let decoded = decode_off_thread(source, ext, pcm, stop.clone()).await;
+        let decoded = decode_off_thread(source, ext, pcm, stop.clone(), skip).await;
         return outcome(decoded, None, &stop);
     };
     let download = Arc::new(Download::new(total));
@@ -102,7 +106,7 @@ pub async fn play(
         pos: 0,
         stop: stop.clone(),
     });
-    let decoded = decode_off_thread(source, ext, pcm, stop.clone()).await;
+    let decoded = decode_off_thread(source, ext, pcm, stop.clone(), skip).await;
     // The decoder is done (the end, a stop, or it gave up): nothing more
     // is wanted from the network.
     feeder.abort();
@@ -114,8 +118,9 @@ async fn decode_off_thread(
     ext: String,
     pcm: tokio::sync::mpsc::Sender<Pcm>,
     stop: Arc<AtomicBool>,
+    skip: usize,
 ) -> Result<usize, String> {
-    tokio::task::spawn_blocking(move || decode(source, &ext, &pcm, &stop))
+    tokio::task::spawn_blocking(move || decode(source, &ext, &pcm, &stop, skip))
         .await
         .map_err(|e| format!("decodificador: {e}"))?
 }
@@ -614,6 +619,7 @@ fn decode(
     ext: &str,
     pcm: &tokio::sync::mpsc::Sender<Pcm>,
     stop: &AtomicBool,
+    mut skip: usize,
 ) -> Result<usize, String> {
     if stop.load(Ordering::Relaxed) {
         return Ok(0);
@@ -707,6 +713,11 @@ fn decode(
             let chunk: Vec<f32> = pending.drain(..CHUNK * 2).collect();
             if stop.load(Ordering::Relaxed) {
                 return Ok(sent);
+            }
+            // Before where a seek asked to start: dropped.
+            if skip > 0 {
+                skip -= 1;
+                continue;
             }
             if pcm.blocking_send(Pcm { samples: chunk }).is_err() {
                 return Ok(sent);
@@ -852,7 +863,7 @@ mod tests {
         let (tx, mut rx) = tokio::sync::mpsc::channel::<Pcm>(10_000);
         let stop = AtomicBool::new(false);
         let worker = std::thread::spawn(move || {
-            let r = decode(Box::new(VecCursor::new(wav)), "wav", &tx, &stop);
+            let r = decode(Box::new(VecCursor::new(wav)), "wav", &tx, &stop, 0);
             drop(tx);
             r
         });
@@ -991,7 +1002,7 @@ mod tests {
             (chunks, first)
         });
         let rt = tokio::runtime::Runtime::new().unwrap();
-        let result = rt.block_on(play(track, tx, stop));
+        let result = rt.block_on(play(track, tx, stop, 0.0));
         let (chunks, first) = reader.join().unwrap();
         (result, chunks, first)
     }
@@ -1125,7 +1136,7 @@ mod tests {
         // the stop flag is checked before the probe. Give an invalid Vec
         // and expect decode to short-circuit after `stop` is seen.
         let data = vec![0u8; 128];
-        let out = decode(Box::new(VecCursor::new(data)), "", &tx, &stop);
+        let out = decode(Box::new(VecCursor::new(data)), "", &tx, &stop, 0);
         // May be Ok (stop seen first) or Err (probe failed): either way,
         // no PCM should have been sent.
         let _ = out;

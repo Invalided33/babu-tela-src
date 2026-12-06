@@ -73,6 +73,9 @@ pub fn draw(ui: &mut Ui, core: &mut Core) {
         Phase::Ready => app(ui, core, &mut acts),
     }
     modals::draw(&ctx, core, &mut acts);
+    if core.music_window && core.phase == Phase::Ready {
+        music::overlay(&ctx, core, &mut acts);
+    }
     modals::pop(&ctx, core, &mut acts);
     toasts(&ctx, core);
     resize_edges(&ctx);

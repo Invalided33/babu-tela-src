@@ -2293,8 +2293,10 @@ impl Call {
                     }
                     // The music queue, so the new person sees what is
                     // playing and what comes next, and its volume.
+                    // Before the songs added after it, never after them
+                    // (it is only taken by an empty queue).
                     if let Some(snapshot) = ctx.music.snapshot() {
-                        p.control.post(snapshot);
+                        p.control.post_ordered(snapshot);
                     }
                 }
             }
@@ -2613,12 +2615,15 @@ pub async fn run(
                 }
             }
             Some(out) = music_out.recv() => {
+                // In the order they were sent: five songs put on at once,
+                // or one and then a skip, each in a task of its own came
+                // in another order, and the others' queue was another.
                 match out.to {
                     Some(uid) => if let Some(p) = call.peers.get(&uid) {
-                        p.control.post(out.msg);
+                        p.control.post_ordered(out.msg);
                     }
                     None => for p in call.peers.values() {
-                        p.control.post(out.msg.clone());
+                        p.control.post_ordered(out.msg.clone());
                     }
                 }
             }
