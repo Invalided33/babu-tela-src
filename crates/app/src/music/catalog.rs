@@ -127,14 +127,29 @@ pub struct PlaylistPage {
     pub tracks: Vec<Found>,
 }
 
+/// Deezer, LRCLIB and the covers: through Tor when it is on (tor.rs), as
+/// GIPHY. Everyone in a call fetches the covers of the queue, so without
+/// it a song someone put on would take my address to Deezer and Google
+/// with Tor on. (The audio stays out of Tor, with its DJ: YouTube turns
+/// Tor away.)
 fn http() -> &'static reqwest::Client {
     static HTTP: OnceLock<reqwest::Client> = OnceLock::new();
     HTTP.get_or_init(|| {
-        reqwest::Client::builder()
+        crate::net::install_crypto_provider();
+        let builder = reqwest::Client::builder()
             .connect_timeout(Duration::from_secs(10))
-            .timeout(Duration::from_secs(15))
-            .build()
-            .unwrap_or_default()
+            .timeout(Duration::from_secs(15));
+        match crate::tor::proxy() {
+            // Never around Tor, as net.rs: the app's own client was made
+            // with this same proxy as it started.
+            Some(proxy) => builder
+                .proxy(reqwest::Proxy::all(proxy).expect("o proxy do Tor"))
+                .connect_timeout(Duration::from_secs(60))
+                .timeout(Duration::from_secs(60))
+                .build()
+                .expect("o cliente do catálogo pelo Tor"),
+            None => builder.build().unwrap_or_default(),
+        }
     })
 }
 
