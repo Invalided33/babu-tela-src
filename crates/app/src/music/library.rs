@@ -214,7 +214,11 @@ impl Library {
     pub fn seeds(&self, max: usize) -> Vec<(u64, String)> {
         let mut out: Vec<(u64, String)> = Vec::new();
         let push = |id: u64, name: &str, out: &mut Vec<(u64, String)>| {
-            if name.is_empty() || out.iter().any(|(i, n)| (id > 0 && *i == id) || n.eq_ignore_ascii_case(name)) {
+            if name.is_empty()
+                || out
+                    .iter()
+                    .any(|(i, n)| (id > 0 && *i == id) || n.eq_ignore_ascii_case(name))
+            {
                 return;
             }
             out.push((id, name.to_owned()));
@@ -226,11 +230,19 @@ impl Library {
             push(a.id, &a.name, &mut out);
         }
         let mut counts: Vec<(u64, String, usize)> = Vec::new();
-        for s in self.liked.iter().chain(self.liked.iter()).chain(self.history.iter()) {
+        for s in self
+            .liked
+            .iter()
+            .chain(self.liked.iter())
+            .chain(self.history.iter())
+        {
             if s.artist.is_empty() {
                 continue;
             }
-            match counts.iter_mut().find(|c| c.1.eq_ignore_ascii_case(&s.artist)) {
+            match counts
+                .iter_mut()
+                .find(|c| c.1.eq_ignore_ascii_case(&s.artist))
+            {
                 Some(c) => {
                     c.2 += 1;
                     if c.0 == 0 {
@@ -240,7 +252,7 @@ impl Library {
                 None => counts.push((s.artist_id, s.artist.clone(), 1)),
             }
         }
-        counts.sort_by(|a, b| b.2.cmp(&a.2));
+        counts.sort_by_key(|c| std::cmp::Reverse(c.2));
         for (id, name, _) in counts {
             push(id, &name, &mut out);
         }
@@ -309,7 +321,11 @@ impl Library {
     /// Moves a playlist's song one place up (`up`) or down.
     pub fn move_in_playlist(&mut self, id: u64, index: usize, up: bool) {
         if let Some(p) = self.playlists.iter_mut().find(|p| p.id == id) {
-            let to = if up { index.checked_sub(1) } else { Some(index + 1) };
+            let to = if up {
+                index.checked_sub(1)
+            } else {
+                Some(index + 1)
+            };
             if let Some(to) = to
                 && to < p.tracks.len()
                 && index < p.tracks.len()

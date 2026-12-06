@@ -71,7 +71,10 @@ pub async fn mix(browser: &str, seed_id: &str) -> Result<Vec<Found>, String> {
 pub fn video_id(song: &Found) -> Option<String> {
     let link = song.link.as_deref()?;
     let at = link.find("v=")? + 2;
-    let id: String = link[at..].chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_').collect();
+    let id: String = link[at..]
+        .chars()
+        .take_while(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+        .collect();
     (id.len() == 11).then_some(id)
 }
 
@@ -89,7 +92,12 @@ pub fn pretty(browser: &str) -> &'static str {
 }
 
 /// A playlist read flat (no video opened) through the browser's session.
-async fn list(tools: &ytdlp::Tools, browser: &str, url: &str, max: usize) -> Result<Vec<Found>, String> {
+async fn list(
+    tools: &ytdlp::Tools,
+    browser: &str,
+    url: &str,
+    max: usize,
+) -> Result<Vec<Found>, String> {
     let mut cmd = Command::new(&tools.yt_dlp);
     cmd.args([
         "--ignore-config",
@@ -119,10 +127,13 @@ async fn list(tools: &ytdlp::Tools, browser: &str, url: &str, max: usize) -> Res
     if !out.status.success() {
         return Err(explain(&String::from_utf8_lossy(&out.stderr), browser));
     }
-    let v: Value = serde_json::from_slice(&out.stdout).map_err(|e| format!("resposta do yt-dlp: {e}"))?;
+    let v: Value =
+        serde_json::from_slice(&out.stdout).map_err(|e| format!("resposta do yt-dlp: {e}"))?;
     let songs = parse_list(&v);
     if songs.is_empty() {
-        return Err("a lista veio vazia (a sessão do YouTube neste navegador está aberta?)".to_owned());
+        return Err(
+            "a lista veio vazia (a sessão do YouTube neste navegador está aberta?)".to_owned(),
+        );
     }
     Ok(songs)
 }
@@ -136,12 +147,21 @@ fn explain(stderr: &str, browser: &str) -> String {
         .trim()
         .to_owned();
     let low = line.to_lowercase();
-    if low.contains("could not copy") || low.contains("database is locked") || low.contains("decrypt") {
-        format!("não deu para ler a sessão do {} (feche o navegador e tente de novo)", pretty(browser))
+    if low.contains("could not copy")
+        || low.contains("database is locked")
+        || low.contains("decrypt")
+    {
+        format!(
+            "não deu para ler a sessão do {} (feche o navegador e tente de novo)",
+            pretty(browser)
+        )
     } else if low.contains("could not find") {
         format!("o {} não está instalado ou não tem perfil", pretty(browser))
     } else if low.contains("sign in") || low.contains("private") || low.contains("does not exist") {
-        format!("o {} não está com o YouTube aberto numa conta", pretty(browser))
+        format!(
+            "o {} não está com o YouTube aberto numa conta",
+            pretty(browser)
+        )
     } else {
         line
     }
@@ -157,16 +177,25 @@ fn parse_list(v: &Value) -> Vec<Found> {
         .filter_map(|e| {
             let id = e["id"].as_str().filter(|id| id.len() == 11)?;
             let raw_title = e["title"].as_str().unwrap_or_default();
-            if raw_title.is_empty() || raw_title == "[Private video]" || raw_title == "[Deleted video]" {
+            if raw_title.is_empty()
+                || raw_title == "[Private video]"
+                || raw_title == "[Deleted video]"
+            {
                 return None;
             }
-            let channel = e["channel"].as_str().or(e["uploader"].as_str()).unwrap_or_default();
+            let channel = e["channel"]
+                .as_str()
+                .or(e["uploader"].as_str())
+                .unwrap_or_default();
             let creator = e["creators"][0].as_str();
             let (artist, title) = names(raw_title, channel, creator);
             Some(Found {
                 title,
                 artist,
-                duration: e["duration"].as_f64().map(|d| d.round() as u32).unwrap_or(0),
+                duration: e["duration"]
+                    .as_f64()
+                    .map(|d| d.round() as u32)
+                    .unwrap_or(0),
                 cover_url: Some(format!("https://i.ytimg.com/vi/{id}/hqdefault.jpg")),
                 link: Some(format!("https://www.youtube.com/watch?v={id}")),
                 ..Found::default()
@@ -198,8 +227,21 @@ fn names(title: &str, channel: &str, creator: Option<&str>) -> (String, String) 
 /// "| Lyrics" and the like.
 fn clean(title: &str) -> String {
     const NOISE: &[&str] = &[
-        "official", "oficial", "video", "vídeo", "clipe", "lyric", "letra", "audio", "áudio", "visualizer",
-        "hd", "4k", "remaster", "mv", "ao vivo",
+        "official",
+        "oficial",
+        "video",
+        "vídeo",
+        "clipe",
+        "lyric",
+        "letra",
+        "audio",
+        "áudio",
+        "visualizer",
+        "hd",
+        "4k",
+        "remaster",
+        "mv",
+        "ao vivo",
     ];
     let mut t = title.split(" | ").next().unwrap_or(title).to_owned();
     loop {
@@ -209,7 +251,9 @@ fn clean(title: &str) -> String {
             Some(']') => '[',
             _ => break,
         };
-        let Some(open) = trimmed.rfind(close) else { break };
+        let Some(open) = trimmed.rfind(close) else {
+            break;
+        };
         let inside = trimmed[open..].to_lowercase();
         if !NOISE.iter().any(|n| inside.contains(n)) || open == 0 {
             break;
@@ -230,11 +274,19 @@ mod tests {
             ("Michael Jackson".into(), "Human Nature".into())
         );
         assert_eq!(
-            names("Queen – Bohemian Rhapsody (Official Video Remastered)", "Queen Official", None),
+            names(
+                "Queen – Bohemian Rhapsody (Official Video Remastered)",
+                "Queen Official",
+                None
+            ),
             ("Queen".into(), "Bohemian Rhapsody".into())
         );
         assert_eq!(
-            names("Pós (Ao Vivo) [Clipe Oficial]", "FelipeeRodrigo", Some("Felipe e Rodrigo")),
+            names(
+                "Pós (Ao Vivo) [Clipe Oficial]",
+                "FelipeeRodrigo",
+                Some("Felipe e Rodrigo")
+            ),
             ("Felipe e Rodrigo".into(), "Pós".into())
         );
         assert_eq!(clean("Stay (feat. X)"), "Stay (feat. X)");

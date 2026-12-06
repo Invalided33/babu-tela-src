@@ -248,7 +248,10 @@ pub async fn playlist_page(id: u64) -> Result<PlaylistPage, String> {
 /// The artists whose name goes with what was typed so far (Deezer's own
 /// order: the best known first).
 pub async fn artists(query: &str) -> Result<Vec<Artist>, String> {
-    Ok(list(&get(url("search/artist", &[("q", query), ("limit", "5")])?).await?, artist))
+    Ok(list(
+        &get(url("search/artist", &[("q", query), ("limit", "5")])?).await?,
+        artist,
+    ))
 }
 
 /// What the field suggests while one types: artists (for Tab), songs and
@@ -326,10 +329,13 @@ pub async fn genre_page(id: u64) -> Result<GenrePage, String> {
     let chart = chart?;
     let mut playlists = list(&chart["playlists"], playlist);
     if playlists.is_empty() && !genre.name.is_empty() {
-        playlists = get(url("search/playlist", &[("q", genre.name.as_str()), ("limit", "12")])?)
-            .await
-            .map(|v| list(&v, playlist))
-            .unwrap_or_default();
+        playlists = get(url(
+            "search/playlist",
+            &[("q", genre.name.as_str()), ("limit", "12")],
+        )?)
+        .await
+        .map(|v| list(&v, playlist))
+        .unwrap_or_default();
     }
     Ok(GenrePage {
         tracks: list(&chart["tracks"], track),
@@ -349,13 +355,34 @@ pub struct Mood {
 /// The Flow's moods. Deezer gives no mood to a song; these are its own
 /// radios made for each mood (ids read from `api.deezer.com/radio`).
 pub const MOODS: &[Mood] = &[
-    Mood { key: "animado", radios: &[39041, 37151] },
-    Mood { key: "festa", radios: &[30951, 648, 42062] },
-    Mood { key: "calmo", radios: &[39031, 40822] },
-    Mood { key: "acustico", radios: &[38435, 37645] },
-    Mood { key: "foco", radios: &[38225, 40762] },
-    Mood { key: "triste", radios: &[39051] },
-    Mood { key: "viagem", radios: &[45104, 30931] },
+    Mood {
+        key: "animado",
+        radios: &[39041, 37151],
+    },
+    Mood {
+        key: "festa",
+        radios: &[30951, 648, 42062],
+    },
+    Mood {
+        key: "calmo",
+        radios: &[39031, 40822],
+    },
+    Mood {
+        key: "acustico",
+        radios: &[38435, 37645],
+    },
+    Mood {
+        key: "foco",
+        radios: &[38225, 40762],
+    },
+    Mood {
+        key: "triste",
+        radios: &[39051],
+    },
+    Mood {
+        key: "viagem",
+        radios: &[45104, 30931],
+    },
 ];
 
 /// The songs of Deezer radios, mixed one of each in turn, without those
@@ -508,7 +535,10 @@ pub async fn lyrics(song: &Found) -> Result<Option<Lyrics>, String> {
     }
     let title = clean_title(&song.title);
     let dur = song.duration.to_string();
-    let mut p = vec![("artist_name", song.artist.as_str()), ("track_name", title.as_str())];
+    let mut p = vec![
+        ("artist_name", song.artist.as_str()),
+        ("track_name", title.as_str()),
+    ];
     if !song.album.is_empty() {
         p.push(("album_name", song.album.as_str()));
     }
@@ -527,7 +557,12 @@ pub async fn lyrics(song: &Found) -> Result<Option<Lyrics>, String> {
                     .as_f64()
                     .is_some_and(|d| (d - f64::from(song.duration)).abs() <= 4.0)
         };
-        let items: Vec<&Value> = found.as_array().into_iter().flatten().filter(|x| near(x)).collect();
+        let items: Vec<&Value> = found
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|x| near(x))
+            .collect();
         v = items
             .iter()
             .find(|x| x["syncedLyrics"].is_string())
@@ -591,7 +626,10 @@ pub async fn radio(artist_id: u64, name: &str) -> Result<Vec<Found>, String> {
             .and_then(Value::as_u64)
             .ok_or_else(|| format!("Deezer não achou o artista \"{name}\""))?
     };
-    Ok(list(&get(url(&format!("artist/{id}/radio"), &[("limit", "40")])?).await?, track))
+    Ok(list(
+        &get(url(&format!("artist/{id}/radio"), &[("limit", "40")])?).await?,
+        track,
+    ))
 }
 
 /// What the profile suggests: songs like its artists', and artists like
@@ -667,7 +705,9 @@ pub async fn for_you(seeds: Vec<(u64, String)>, skip: Vec<String>) -> Result<For
     for i in 0..10 {
         for l in &lists {
             if let Some(a) = l.get(i)
-                && !seeds.iter().any(|(id, n)| *id == a.id || n.eq_ignore_ascii_case(&a.name))
+                && !seeds
+                    .iter()
+                    .any(|(id, n)| *id == a.id || n.eq_ignore_ascii_case(&a.name))
                 && !artists.iter().any(|b| b.id == a.id)
             {
                 artists.push(a.clone());
@@ -786,7 +826,16 @@ pub async fn cover(url: &str) -> Option<Arc<egui::ColorImage>> {
     if !cover_allowed(url) {
         return None;
     }
-    let bytes = http().get(url).send().await.ok()?.error_for_status().ok()?.bytes().await.ok()?;
+    let bytes = http()
+        .get(url)
+        .send()
+        .await
+        .ok()?
+        .error_for_status()
+        .ok()?
+        .bytes()
+        .await
+        .ok()?;
     tokio::task::spawn_blocking(move || {
         let img = image::load_from_memory(&bytes).ok()?;
         if u64::from(img.width()) * u64::from(img.height()) > crate::images::MAX_PIXELS {
@@ -823,7 +872,10 @@ mod tests {
         .unwrap();
         let f = list(&v, track);
         assert_eq!(f.len(), 2);
-        assert_eq!((f[0].title.as_str(), f[0].artist.as_str(), f[0].duration), ("Human Nature", "Michael Jackson", 246));
+        assert_eq!(
+            (f[0].title.as_str(), f[0].artist.as_str(), f[0].duration),
+            ("Human Nature", "Michael Jackson", 246)
+        );
         assert_eq!((f[0].id, f[0].artist_id, f[0].album_id), (7, 259, 9));
         assert_eq!(f[0].album, "Thriller");
         assert!(f[0].cover_url.is_some());
@@ -843,7 +895,10 @@ mod tests {
         .unwrap();
         let a = list(&v, artist);
         assert_eq!(a.len(), 2);
-        assert_eq!((a[0].name.as_str(), a[0].id, a[0].fans), ("Michael Jackson", 259, 5));
+        assert_eq!(
+            (a[0].name.as_str(), a[0].id, a[0].fans),
+            ("Michael Jackson", 259, 5)
+        );
         assert!(a[0].picture_url.is_some());
         assert!(a[1].picture_url.is_none(), "pictures only from Deezer");
 
@@ -853,7 +908,10 @@ mod tests {
         )
         .unwrap();
         let al = album(&al).unwrap();
-        assert_eq!((al.year.as_str(), al.artist_id, al.kind.as_str()), ("1982", 259, "album"));
+        assert_eq!(
+            (al.year.as_str(), al.artist_id, al.kind.as_str()),
+            ("1982", 259, "album")
+        );
 
         let pl: Value = serde_json::from_str(
             r#"{"id":3,"title":"Top Brasil","nb_tracks":50,"user":{"name":"Deezer"}}"#,
@@ -865,7 +923,9 @@ mod tests {
 
     #[test]
     fn reads_timed_lyrics() {
-        let l = parse_lrc("[00:11.99] Isso não é uma disputa\n[01:02.50][02:00.00] Refrão\nsem tempo\n[00:20.00]");
+        let l = parse_lrc(
+            "[00:11.99] Isso não é uma disputa\n[01:02.50][02:00.00] Refrão\nsem tempo\n[00:20.00]",
+        );
         assert_eq!(l.len(), 4);
         assert_eq!(l[0], (11.99, "Isso não é uma disputa".to_owned()));
         assert_eq!(l[1], (20.0, String::new()));
@@ -895,15 +955,23 @@ mod tests {
             artist: "a".into(),
             ..Found::default()
         };
-        let mixed = round_robin(&[vec![s(1), s(2), s(3)], vec![s(4), s(1)]], vec!["dz:2".into()], 10);
+        let mixed = round_robin(
+            &[vec![s(1), s(2), s(3)], vec![s(4), s(1)]],
+            vec!["dz:2".into()],
+            10,
+        );
         let ids: Vec<u64> = mixed.iter().map(|f| f.id).collect();
         assert_eq!(ids, [1, 4, 3]);
     }
 
     #[test]
     fn covers_only_from_deezer_and_youtube() {
-        assert!(cover_allowed("https://e-cdns-images.dzcdn.net/images/cover/x/250x250.jpg"));
-        assert!(cover_allowed("https://cdn-images.dzcdn.net/images/cover/x/250x250.jpg"));
+        assert!(cover_allowed(
+            "https://e-cdns-images.dzcdn.net/images/cover/x/250x250.jpg"
+        ));
+        assert!(cover_allowed(
+            "https://cdn-images.dzcdn.net/images/cover/x/250x250.jpg"
+        ));
         assert!(cover_allowed("https://i.ytimg.com/vi/abc/mqdefault.jpg"));
         assert!(!cover_allowed("http://i.ytimg.com/vi/abc/mqdefault.jpg"));
         assert!(!cover_allowed("https://evil.example/dzcdn.net/x.jpg"));

@@ -746,7 +746,11 @@ impl Smoke {
             // musica-flow:<mood>: a Flow tile clicked.
             ("musica-flow", mood) => {
                 if let Some(m) = crate::music::catalog::MOODS.iter().find(|m| m.key == mood) {
-                    let name = core.me.as_ref().map(|m| m.name().to_owned()).unwrap_or_default();
+                    let name = core
+                        .me
+                        .as_ref()
+                        .map(|m| m.name().to_owned())
+                        .unwrap_or_default();
                     core.music.start_flow(m, name);
                 }
             }
@@ -768,17 +772,26 @@ impl Smoke {
             ("musica-menu", _) => {
                 if let Some(now) = core.music.now_playing() {
                     let at = core.ctx.content_rect().center();
-                    core.music_ui.show_menu(crate::music::Music::found_of(&now), at);
+                    core.music_ui
+                        .show_menu(crate::music::Music::found_of(&now), at);
                 }
             }
             // musica-busca:<name>: what a search by that name found plays
             // (as a click on its first song would).
             ("musica-busca", q) => {
                 let (music, q) = (core.music.clone(), q.to_owned());
-                let name = core.me.as_ref().map(|m| m.name().to_owned()).unwrap_or_default();
+                let name = core
+                    .me
+                    .as_ref()
+                    .map(|m| m.name().to_owned())
+                    .unwrap_or_default();
                 core.rt.spawn(async move {
                     match crate::music::catalog::search(&q).await {
-                        Ok(r) => music.play_many(r.tracks.into_iter().take(5).collect(), crate::music::Place::Now, name),
+                        Ok(r) => music.play_many(
+                            r.tracks.into_iter().take(5).collect(),
+                            crate::music::Place::Now,
+                            name,
+                        ),
                         Err(e) => crate::logln!("smoke: musica-busca: {e}"),
                     }
                 });

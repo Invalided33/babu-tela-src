@@ -255,7 +255,11 @@ impl Queue {
             Some("m-order") => {
                 let ids: Vec<String> = msg["ids"]
                     .as_array()
-                    .map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_owned)).collect())
+                    .map(|a| {
+                        a.iter()
+                            .filter_map(|v| v.as_str().map(str::to_owned))
+                            .collect()
+                    })
                     .unwrap_or_default();
                 self.set_order(&ids)
             }
@@ -405,7 +409,12 @@ impl Queue {
 
     /// The ids of what comes next, in order (for `m-order`).
     pub fn next_ids(&self) -> Vec<String> {
-        self.lock().items.iter().skip(1).map(|i| i.id.clone()).collect()
+        self.lock()
+            .items
+            .iter()
+            .skip(1)
+            .map(|i| i.id.clone())
+            .collect()
     }
 
     /// The song playing now goes on from `at` seconds (its DJ starts it

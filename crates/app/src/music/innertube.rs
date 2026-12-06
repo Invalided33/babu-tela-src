@@ -49,27 +49,21 @@ const CLIENTS: &[Client] = &[
         version: "20.03.02",
         user_agent: "com.google.ios.youtube/20.03.02 (iPhone16,2; U; CPU iOS 18_2_1 like Mac OS X)",
         params: "2AMB",
-        device: || {
-            json!({ "deviceMake": "Apple", "deviceModel": "iPhone16,2", "osName": "iPhone", "osVersion": "18.2.1.22C161" })
-        },
+        device: || json!({ "deviceMake": "Apple", "deviceModel": "iPhone16,2", "osName": "iPhone", "osVersion": "18.2.1.22C161" }),
     },
     Client {
         name: "IOS",
         version: "20.10.4",
         user_agent: "com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X)",
         params: "2AMB",
-        device: || {
-            json!({ "deviceMake": "Apple", "deviceModel": "iPhone16,2", "osName": "iPhone", "osVersion": "18.3.2.22D82" })
-        },
+        device: || json!({ "deviceMake": "Apple", "deviceModel": "iPhone16,2", "osName": "iPhone", "osVersion": "18.3.2.22D82" }),
     },
     Client {
         name: "ANDROID_VR",
         version: "1.65.10",
         user_agent: "com.google.android.apps.youtube.vr.oculus/1.65.10 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip",
         params: "2AMB",
-        device: || {
-            json!({ "deviceMake": "Oculus", "deviceModel": "Quest 3", "androidSdkVersion": 32, "osName": "Android", "osVersion": "12L" })
-        },
+        device: || json!({ "deviceMake": "Oculus", "deviceModel": "Quest 3", "androidSdkVersion": 32, "osName": "Android", "osVersion": "12L" }),
     },
 ];
 
@@ -132,7 +126,10 @@ pub async fn extract(link: &str) -> Result<Extracted, String> {
             .pointer("/videoDetails/isLiveContent")
             .and_then(Value::as_bool)
             .unwrap_or(false)
-            && player.pointer("/videoDetails/isLive").and_then(Value::as_bool) == Some(true)
+            && player
+                .pointer("/videoDetails/isLive")
+                .and_then(Value::as_bool)
+                == Some(true)
         {
             // A live stream only comes as HLS: yt-dlp's way handles it.
             return Err("transmissão ao vivo".to_owned());
@@ -147,7 +144,11 @@ pub async fn extract(link: &str) -> Result<Extracted, String> {
         }
         LAST_CLIENT.store(i, Ordering::Relaxed);
         let details = &player["videoDetails"];
-        let title = details["title"].as_str().unwrap_or("desconhecido").trim().to_owned();
+        let title = details["title"]
+            .as_str()
+            .unwrap_or("desconhecido")
+            .trim()
+            .to_owned();
         let uploader = details["author"]
             .as_str()
             .map(|s| s.trim().trim_end_matches(" - Topic").to_owned())
@@ -184,7 +185,9 @@ struct Audio {
 
 /// The best Opus/WebM (`opus` true) or AAC/MP4 format with a direct link.
 fn best_audio(player: &Value, opus: bool) -> Option<Audio> {
-    let formats = player.pointer("/streamingData/adaptiveFormats")?.as_array()?;
+    let formats = player
+        .pointer("/streamingData/adaptiveFormats")?
+        .as_array()?;
     let mut best: Option<Audio> = None;
     for f in formats {
         let mime = f["mimeType"].as_str().unwrap_or("");
@@ -290,7 +293,9 @@ pub async fn find_video(artist: &str, title: &str, length: u32) -> Result<String
     // No video names the song where it should: once more with the bare
     // name, without "(Ao Vivo no …)".
     let plain = format!("{artist} {}", without_brackets(title));
-    if !candidates.iter().any(|c| names_the_song(&c.title, artist, title))
+    if !candidates
+        .iter()
+        .any(|c| names_the_song(&c.title, artist, title))
         && plain.trim() != query.trim()
         && let Ok(more) = search(&plain).await
     {
@@ -413,11 +418,45 @@ fn normalize(s: &str) -> String {
 fn filler(w: &str) -> bool {
     matches!(
         w,
-        "ao" | "vivo" | "live" | "clipe" | "videoclipe" | "oficial" | "official" | "video"
-            | "audio" | "lyric" | "lyrics" | "letra" | "dvd" | "cd" | "hd" | "4k" | "hq"
-            | "visualizer" | "versao" | "version" | "acustico" | "acoustic" | "novo"
-            | "remastered" | "remasterizado" | "remaster" | "music" | "musica" | "mv"
-            | "em" | "no" | "na" | "e" | "and" | "the" | "a" | "o" | "de" | "da" | "do"
+        "ao" | "vivo"
+            | "live"
+            | "clipe"
+            | "videoclipe"
+            | "oficial"
+            | "official"
+            | "video"
+            | "audio"
+            | "lyric"
+            | "lyrics"
+            | "letra"
+            | "dvd"
+            | "cd"
+            | "hd"
+            | "4k"
+            | "hq"
+            | "visualizer"
+            | "versao"
+            | "version"
+            | "acustico"
+            | "acoustic"
+            | "novo"
+            | "remastered"
+            | "remasterizado"
+            | "remaster"
+            | "music"
+            | "musica"
+            | "mv"
+            | "em"
+            | "no"
+            | "na"
+            | "e"
+            | "and"
+            | "the"
+            | "a"
+            | "o"
+            | "de"
+            | "da"
+            | "do"
     ) || (w.len() == 4
         && (w.starts_with("19") || w.starts_with("20"))
         && w.chars().all(|c| c.is_ascii_digit()))
@@ -476,7 +515,9 @@ fn song_part(video_title: &str, artist: &str) -> (Vec<String>, Vec<String>) {
             }
             ')' | ']' | '】' | '}' => depth = (depth - 1).max(0),
             _ if depth > 0 => {}
-            '|' | '"' | '“' | '”' | '–' | '—' | '•' => parts.push(std::mem::take(&mut now)),
+            '|' | '"' | '“' | '”' | '–' | '—' | '•' => {
+                parts.push(std::mem::take(&mut now))
+            }
             '/' if chars.peek() == Some(&'/') => {
                 chars.next();
                 parts.push(std::mem::take(&mut now));
@@ -499,7 +540,11 @@ fn song_part(video_title: &str, artist: &str) -> (Vec<String>, Vec<String>) {
     let mut segs: Vec<Vec<String>> = Vec::new();
     for (i, s) in parts.iter().enumerate() {
         let n = normalize(s);
-        let mut w: Vec<String> = n.split_whitespace().filter(not_and).map(str::to_owned).collect();
+        let mut w: Vec<String> = n
+            .split_whitespace()
+            .filter(not_and)
+            .map(str::to_owned)
+            .collect();
         if w.is_empty() {
             continue;
         }
@@ -625,11 +670,20 @@ mod tests {
     #[test]
     fn reads_the_video_id_of_every_kind_of_link() {
         let id = Some("dQw4w9WgXcQ".to_owned());
-        assert_eq!(video_id("https://www.youtube.com/watch?v=dQw4w9WgXcQ&t=3"), id);
+        assert_eq!(
+            video_id("https://www.youtube.com/watch?v=dQw4w9WgXcQ&t=3"),
+            id
+        );
         assert_eq!(video_id("https://youtu.be/dQw4w9WgXcQ?si=x"), id);
-        assert_eq!(video_id("https://music.youtube.com/watch?v=dQw4w9WgXcQ"), id);
+        assert_eq!(
+            video_id("https://music.youtube.com/watch?v=dQw4w9WgXcQ"),
+            id
+        );
         assert_eq!(video_id("https://www.youtube.com/shorts/dQw4w9WgXcQ"), id);
-        assert_eq!(video_id("https://www.youtube.com/playlist?list=PL123"), None);
+        assert_eq!(
+            video_id("https://www.youtube.com/playlist?list=PL123"),
+            None
+        );
         assert_eq!(video_id("https://www.youtube.com/watch?v=curto"), None);
     }
 
@@ -640,13 +694,21 @@ mod tests {
             "Nosso Sentimento",
             "Fora da Lei (Ao Vivo)"
         ));
-        assert!(names_the_song("Fora da Lei (Ao Vivo)", "Nosso Sentimento", "Fora da Lei (Ao Vivo)"));
+        assert!(names_the_song(
+            "Fora da Lei (Ao Vivo)",
+            "Nosso Sentimento",
+            "Fora da Lei (Ao Vivo)"
+        ));
         assert!(names_the_song(
             "Péricles, Ferrugem - Eu Não Sou De Me Entregar | As Vozes (Vídeo Oficial)",
             "Péricles",
             "Eu Não Sou De Me Entregar (Ao Vivo)"
         ));
-        assert!(names_the_song("Racionais Mc's - A Vi\u{301}tima (Letra)", "Racionais MC's", "A Vítima"));
+        assert!(names_the_song(
+            "Racionais Mc's - A Vi\u{301}tima (Letra)",
+            "Racionais MC's",
+            "A Vítima"
+        ));
     }
 
     #[test]
@@ -663,7 +725,10 @@ mod tests {
             channel: "Fulano".into(),
             length: Some(250),
         };
-        assert!(score(&topic, "Michael Jackson", "Human Nature", 246) > score(&cover, "Michael Jackson", "Human Nature", 246));
+        assert!(
+            score(&topic, "Michael Jackson", "Human Nature", 246)
+                > score(&cover, "Michael Jackson", "Human Nature", 246)
+        );
     }
 
     /// The whole way, over the internet: a name looked up on Deezer, its
@@ -675,13 +740,24 @@ mod tests {
         use std::sync::Arc;
         use std::sync::atomic::AtomicBool;
         let _ = rustls::crypto::ring::default_provider().install_default();
-        let found = super::super::catalog::search("Michael Jackson Human Nature").await.unwrap();
+        let found = super::super::catalog::search("Michael Jackson Human Nature")
+            .await
+            .unwrap();
         let song = &found.tracks[0];
         assert!(song.cover_url.is_some(), "the cover came");
-        let link = find_video(&song.artist, &song.title, song.duration).await.unwrap();
+        let link = find_video(&song.artist, &song.title, song.duration)
+            .await
+            .unwrap();
         let started = std::time::Instant::now();
         let audio = extract(&link).await.unwrap();
-        println!("{} → {} ({}, {:?} s) em {:?}", song.title, link, audio.ext, audio.duration, started.elapsed());
+        println!(
+            "{} → {} ({}, {:?} s) em {:?}",
+            song.title,
+            link,
+            audio.ext,
+            audio.duration,
+            started.elapsed()
+        );
         let (tx, mut rx) = tokio::sync::mpsc::channel(1000);
         let stop = Arc::new(AtomicBool::new(false));
         let play = tokio::spawn(super::super::stream::play(audio, tx, stop.clone(), 0.0));

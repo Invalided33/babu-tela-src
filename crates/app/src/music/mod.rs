@@ -15,13 +15,15 @@ pub mod catalog;
 pub mod extractor;
 pub mod innertube;
 pub mod library;
-pub mod youtube;
 pub mod queue;
 pub mod stream;
+pub mod youtube;
 pub mod ytdlp;
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{
+    AtomicBool, AtomicI64, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering,
+};
 use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -198,7 +200,12 @@ pub enum Loaded {
 impl Page {
     /// The page of a song's words.
     pub fn lyrics_of(song: &catalog::Found) -> Page {
-        Page::Lyrics(song.artist.clone(), song.title.clone(), song.album.clone(), song.duration)
+        Page::Lyrics(
+            song.artist.clone(),
+            song.title.clone(),
+            song.album.clone(),
+            song.duration,
+        )
     }
 }
 
@@ -378,7 +385,13 @@ impl Music {
         let this = self.clone();
         self.rt.spawn(async move {
             tokio::time::sleep(Duration::from_millis(250)).await;
-            if this.suggest.lock().unwrap_or_else(PoisonError::into_inner).turn != turn {
+            if this
+                .suggest
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .turn
+                != turn
+            {
                 return; // more was typed meanwhile
             }
             let found = catalog::suggestions(&query).await;
@@ -749,7 +762,10 @@ impl Music {
         if self.youtube_busy.swap(true, Ordering::SeqCst) {
             return;
         }
-        *self.youtube_error.lock().unwrap_or_else(PoisonError::into_inner) = None;
+        *self
+            .youtube_error
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = None;
         self.ctx.request_repaint();
         let this = self.clone();
         self.rt.spawn(async move {
@@ -771,7 +787,10 @@ impl Music {
                     if !quiet {
                         (this.toast)(crate::tf!("music.youtube_failed", e = e));
                     }
-                    *this.youtube_error.lock().unwrap_or_else(PoisonError::into_inner) = Some(e);
+                    *this
+                        .youtube_error
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner) = Some(e);
                 }
             }
             this.ctx.request_repaint();
@@ -797,10 +816,16 @@ impl Music {
 
     pub fn disconnect_youtube(&self) {
         self.edit_library(|l| l.profile.disconnect_youtube());
-        *self.youtube_error.lock().unwrap_or_else(PoisonError::into_inner) = None;
+        *self
+            .youtube_error
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = None;
     }
 
-    async fn read_youtube(self: &Arc<Music>, browser: Option<String>) -> Result<(usize, usize, String), String> {
+    async fn read_youtube(
+        self: &Arc<Music>,
+        browser: Option<String>,
+    ) -> Result<(usize, usize, String), String> {
         let (browser, liked) = youtube::liked(browser.as_deref()).await?;
         // The artists most liked there, as Deezer knows them.
         let mut counts: Vec<(String, usize)> = Vec::new();
@@ -808,12 +833,15 @@ impl Music {
             if s.artist.is_empty() {
                 continue;
             }
-            match counts.iter_mut().find(|c| c.0.eq_ignore_ascii_case(&s.artist)) {
+            match counts
+                .iter_mut()
+                .find(|c| c.0.eq_ignore_ascii_case(&s.artist))
+            {
                 Some(c) => c.1 += 1,
                 None => counts.push((s.artist.clone(), 1)),
             }
         }
-        counts.sort_by(|a, b| b.1.cmp(&a.1));
+        counts.sort_by_key(|c| std::cmp::Reverse(c.1));
         let lookups: Vec<_> = counts
             .into_iter()
             .take(15)
@@ -843,7 +871,11 @@ impl Music {
             if seeds.len() >= 6 {
                 break;
             }
-            if youtube::video_id(s).is_some() && !seeds.iter().any(|x| x.artist.eq_ignore_ascii_case(&s.artist)) {
+            if youtube::video_id(s).is_some()
+                && !seeds
+                    .iter()
+                    .any(|x| x.artist.eq_ignore_ascii_case(&s.artist))
+            {
                 seeds.push(s.clone());
             }
         }
@@ -902,7 +934,12 @@ impl Music {
                 Ok(found) => {
                     let first = song.as_ref().map(|s| s.key());
                     let mut songs: Vec<catalog::Found> = song.into_iter().collect();
-                    songs.extend(found.into_iter().filter(|f| Some(f.key()) != first).take(30));
+                    songs.extend(
+                        found
+                            .into_iter()
+                            .filter(|f| Some(f.key()) != first)
+                            .take(30),
+                    );
                     if songs.is_empty() {
                         (this.toast)(crate::t!("music.radio_empty").to_owned());
                         return;
@@ -927,7 +964,13 @@ impl Music {
     /// what played lately, play now in place of what was coming.
     pub fn start_flow(self: &Arc<Music>, mood: &'static catalog::Mood, by_name: String) {
         let this = self.clone();
-        let skip = self.with_library(|l| l.history.iter().take(40).map(|s| s.key()).collect::<Vec<_>>());
+        let skip = self.with_library(|l| {
+            l.history
+                .iter()
+                .take(40)
+                .map(|s| s.key())
+                .collect::<Vec<_>>()
+        });
         self.rt.spawn(async move {
             match catalog::radios_mix(mood.radios, skip).await {
                 Ok(songs) if !songs.is_empty() => {
@@ -956,7 +999,10 @@ impl Music {
             // Searches pile up: they go when there are many.
             if pages.len() > 80 {
                 pages.retain(|p, _| {
-                    !matches!(p, Page::Search(_) | Page::ForYou(_) | Page::Releases(_) | Page::Lyrics(..))
+                    !matches!(
+                        p,
+                        Page::Search(_) | Page::ForYou(_) | Page::Releases(_) | Page::Lyrics(..)
+                    )
                 });
             }
             pages.insert(
@@ -971,26 +1017,42 @@ impl Music {
         self.rt.spawn(async move {
             let loaded = match &key {
                 Page::Home => catalog::home().await.map(|h| Loaded::Home(Arc::new(h))),
-                Page::Search(q) => catalog::search(q).await.map(|r| Loaded::Search(Arc::new(r))),
-                Page::Artist(id) => catalog::artist_page(*id).await.map(|a| Loaded::Artist(Arc::new(a))),
-                Page::Album(id) => catalog::album_page(*id).await.map(|a| Loaded::Album(Arc::new(a))),
+                Page::Search(q) => catalog::search(q)
+                    .await
+                    .map(|r| Loaded::Search(Arc::new(r))),
+                Page::Artist(id) => catalog::artist_page(*id)
+                    .await
+                    .map(|a| Loaded::Artist(Arc::new(a))),
+                Page::Album(id) => catalog::album_page(*id)
+                    .await
+                    .map(|a| Loaded::Album(Arc::new(a))),
                 Page::ForYou(_) => {
                     let (seeds, skip) = this.with_library(|l| {
                         (
                             l.seeds(10),
-                            l.history.iter().take(30).map(|s| s.key()).collect::<Vec<_>>(),
+                            l.history
+                                .iter()
+                                .take(30)
+                                .map(|s| s.key())
+                                .collect::<Vec<_>>(),
                         )
                     });
-                    catalog::for_you(seeds, skip).await.map(|f| Loaded::ForYou(Arc::new(f)))
+                    catalog::for_you(seeds, skip)
+                        .await
+                        .map(|f| Loaded::ForYou(Arc::new(f)))
                 }
-                Page::Playlist(id) => {
-                    catalog::playlist_page(*id).await.map(|p| Loaded::Playlist(Arc::new(p)))
-                }
+                Page::Playlist(id) => catalog::playlist_page(*id)
+                    .await
+                    .map(|p| Loaded::Playlist(Arc::new(p))),
                 Page::Genres => catalog::genres().await.map(|g| Loaded::Genres(Arc::new(g))),
-                Page::Genre(id) => catalog::genre_page(*id).await.map(|g| Loaded::Genre(Arc::new(g))),
+                Page::Genre(id) => catalog::genre_page(*id)
+                    .await
+                    .map(|g| Loaded::Genre(Arc::new(g))),
                 Page::Releases(_) => {
                     let followed = this.with_library(|l| l.followed());
-                    catalog::new_releases(followed).await.map(|a| Loaded::Releases(Arc::new(a)))
+                    catalog::new_releases(followed)
+                        .await
+                        .map(|a| Loaded::Releases(Arc::new(a)))
                 }
                 Page::Lyrics(artist, title, album, duration) => {
                     let song = catalog::Found {
@@ -1000,7 +1062,9 @@ impl Music {
                         duration: *duration,
                         ..catalog::Found::default()
                     };
-                    catalog::lyrics(&song).await.map(|l| Loaded::Lyrics(Arc::new(l)))
+                    catalog::lyrics(&song)
+                        .await
+                        .map(|l| Loaded::Lyrics(Arc::new(l)))
                 }
             };
             let state = match loaded {
@@ -1153,7 +1217,10 @@ impl Music {
             return;
         };
         let before = if view.elapsed < 3.0 {
-            self.back.lock().unwrap_or_else(PoisonError::into_inner).pop()
+            self.back
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .pop()
         } else {
             None
         };
@@ -1188,14 +1255,20 @@ impl Music {
     }
 
     fn restart_at(self: &Arc<Music>, id: &str, at: f64) {
-        *self.seek_from.lock().unwrap_or_else(PoisonError::into_inner) = Some((id.to_owned(), at));
+        *self
+            .seek_from
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some((id.to_owned(), at));
         self.stop_dj();
         self.sync_dj();
     }
 
     /// Where a song starting now begins: 0, or where a seek put it.
     fn take_seek(&self, id: &str) -> f64 {
-        let mut s = self.seek_from.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut s = self
+            .seek_from
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         match s.take() {
             Some((sid, at)) if sid == id => at,
             other => {
@@ -1277,8 +1350,13 @@ impl Music {
         // then post to all.
         let head = self.queue.now_playing();
         let (added, msg) = match (place, &head) {
-            (Place::End, _) | (_, None) => (self.queue.add(item.clone()), queue::add_message(&item)),
-            _ => (self.queue.add_next(item.clone()), queue::add_next_message(&item)),
+            (Place::End, _) | (_, None) => {
+                (self.queue.add(item.clone()), queue::add_message(&item))
+            }
+            _ => (
+                self.queue.add_next(item.clone()),
+                queue::add_next_message(&item),
+            ),
         };
         if added {
             self.broadcast(msg);
@@ -1511,7 +1589,8 @@ impl Music {
                     from,
                 );
             });
-            this.decode(&item, extracted, pcm_tx, &stop_for_task, from).await;
+            this.decode(&item, extracted, pcm_tx, &stop_for_task, from)
+                .await;
             // Wait for the encoder to drain so a quick-ending song is
             // heard whole before the queue moves on.
             let _ = encoder_task.await;
@@ -1671,9 +1750,18 @@ impl Music {
                 item.id.clone(),
             );
             let feeder = tokio::task::spawn_blocking(move || {
-                solo_feeder(&mut pcm_rx, &feed_for_task, &stop_f, &paused_f, &this_f, &id_f, from);
+                solo_feeder(
+                    &mut pcm_rx,
+                    &feed_for_task,
+                    &stop_f,
+                    &paused_f,
+                    &this_f,
+                    &id_f,
+                    from,
+                );
             });
-            this.decode(&item, extracted, pcm_tx, &stop_for_task, from).await;
+            this.decode(&item, extracted, pcm_tx, &stop_for_task, from)
+                .await;
             let _ = feeder.await;
             if !stop_for_task.load(Ordering::Relaxed) {
                 this.finished(&item.id);
@@ -1713,7 +1801,11 @@ impl Music {
                     return;
                 }
             };
-            let played = this.played.lock().unwrap_or_else(PoisonError::into_inner).clone();
+            let played = this
+                .played
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone();
             let fresh: Vec<catalog::Found> = list
                 .into_iter()
                 .filter(|f| !played.contains(&played_key(&f.artist, &f.title)))
@@ -1827,6 +1919,7 @@ fn turn(samples: &mut [f32], from: f32, to: f32) {
 /// burst), gates on pause (keeps the song in memory while paused), starts
 /// the elapsed clock on the first chunk that goes out, and turns the song
 /// to the volume everyone set (the queue's).
+#[allow(clippy::too_many_arguments)]
 fn paced_encoder(
     sound: Arc<crate::voice::audio::ScreenSound>,
     pcm_rx: &mut tokio::sync::mpsc::Receiver<Pcm>,
