@@ -14,7 +14,7 @@ exclude = ["crates/worker", "vendor/rtc", "vendor/rtc-dtls", "vendor/rtc-sctp", 
 
 # The version lives only here: the app, the server and the installer read it.
 [workspace.package]
-version = "0.14.6"
+version = "0.14.7"
 edition = "2024"
 authors = ["Babu Tela"]
 publish = false
