@@ -111,6 +111,9 @@ pub struct Music {
     pages: Mutex<HashMap<Page, PageState>>,
     /// The liked songs, the playlists made here and the history.
     library: Mutex<library::Library>,
+    /// Its changes so far, and the last one written down.
+    library_edits: AtomicU64,
+    library_saved: Arc<Mutex<u64>>,
     /// `Repeat` as a number: what happens when a song ends.
     repeat: AtomicU8,
     /// The next song is picked at random from what comes next.
@@ -340,6 +343,8 @@ impl Music {
             timing: Mutex::new(Timing::default()),
             pages: Mutex::new(HashMap::new()),
             library: Mutex::new(library::Library::default()),
+            library_edits: AtomicU64::new(0),
+            library_saved: Arc::new(Mutex::new(0)),
             repeat: AtomicU8::new(0),
             shuffle: AtomicBool::new(false),
             back: Mutex::new(Vec::new()),
@@ -1154,12 +1159,23 @@ impl Music {
 
     /// Changes the library and writes it down (off the window's thread).
     pub fn edit_library<R>(&self, f: impl FnOnce(&mut library::Library) -> R) -> R {
-        let (r, copy) = {
+        let (r, copy, edit) = {
             let mut lib = self.library.lock().unwrap_or_else(PoisonError::into_inner);
             let r = f(&mut lib);
-            (r, lib.clone())
+            let edit = self.library_edits.fetch_add(1, Ordering::SeqCst) + 1;
+            (r, lib.clone(), edit)
         };
-        self.rt.spawn_blocking(move || copy.save());
+        // One write at a time, and never an older copy over a newer one:
+        // two changes close together (a like as a song begins) went down
+        // through the same temporary file, from two threads at once.
+        let saved = self.library_saved.clone();
+        self.rt.spawn_blocking(move || {
+            let mut last = saved.lock().unwrap_or_else(PoisonError::into_inner);
+            if edit > *last {
+                copy.save();
+                *last = edit;
+            }
+        });
         self.ctx.request_repaint();
         r
     }
