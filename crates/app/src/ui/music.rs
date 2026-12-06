@@ -1225,8 +1225,9 @@ fn tile(
             Vec2::splat(side),
         );
         let clip = ui.painter().with_clip_rect(rect);
-        if let Some(img) = core.music.cover(url) {
-            let tex = cover_texture(ui, url, &img);
+        if ui.is_rect_visible(rect)
+            && let Some(tex) = core.music.cover(url)
+        {
             let mut mesh = egui::Mesh::with_texture(tex.id());
             mesh.add_rect_with_uv(
                 pic,
@@ -3684,10 +3685,12 @@ fn my_name(core: &Core) -> String {
 /// A cover in `rect`: the picture once it is here (fetched the first time it
 /// is asked for), a plain square until then.
 fn paint_cover(ui: &Ui, core: &Core, url: Option<&str>, rect: Rect, radius: u8) {
-    let tex = url.and_then(|url| {
-        let img = core.music.cover(url)?;
-        Some(cover_texture(ui, url, &img))
-    });
+    // Scrolled out of sight: nothing to draw, nor to fetch (a long page
+    // would bring all its covers at once, and keep them all).
+    if !ui.is_rect_visible(rect) {
+        return;
+    }
+    let tex = url.and_then(|url| core.music.cover(url));
     match tex {
         Some(tex) => {
             egui::Image::new((tex.id(), rect.size()))
@@ -3723,21 +3726,6 @@ fn square_uv(size: [usize; 2], youtube: bool) -> Rect {
     let side = w.min(content_h);
     let (u, v) = ((w - side) / 2.0 / w, (h - side) / 2.0 / h);
     Rect::from_min_max(pos2(u, v), pos2(1.0 - u, 1.0 - v))
-}
-
-/// The cover as a texture, made once and kept in egui's memory by its URL.
-fn cover_texture(ui: &Ui, url: &str, img: &egui::ColorImage) -> egui::TextureHandle {
-    let id = Id::unique(("music-cover", url));
-    if let Some(tex) = ui.ctx().data(|d| d.get_temp::<egui::TextureHandle>(id)) {
-        return tex;
-    }
-    let tex = ui.ctx().load_texture(
-        format!("music-cover-{url}"),
-        img.clone(),
-        egui::TextureOptions::LINEAR,
-    );
-    ui.ctx().data_mut(|d| d.insert_temp(id, tex.clone()));
-    tex
 }
 
 fn subtitle_for(item: &Item, in_call: bool) -> String {

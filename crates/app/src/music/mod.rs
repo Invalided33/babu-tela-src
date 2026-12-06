@@ -128,9 +128,8 @@ pub struct Music {
     youtube_error: Mutex<Option<String>>,
     /// The mixes were checked for age once since the app opened.
     mixes_checked: AtomicBool,
-    /// The covers seen so far, by address: `None` while one comes, or when
-    /// it did not.
-    covers: Mutex<HashMap<String, Option<Arc<egui::ColorImage>>>>,
+    /// The covers shown lately, by address (MAX_COVERS at most).
+    covers: Mutex<Covers>,
     /// The artists suggested for what is typed in the music window's field.
     suggest: Mutex<Suggest>,
     /// Where the music plays out of a call (the cues' output, sounds.rs).
@@ -149,6 +148,45 @@ pub struct Music {
 
 /// Who adds the songs out of a call: this PC alone, for its own ears.
 const SOLO: i64 = -1;
+
+/// The most covers kept at once. Each is a texture of 220 px (some 190
+/// KB): more than a page of the music window shows, and browsing for an
+/// afternoon no longer piles up hundreds of megabytes of them.
+const MAX_COVERS: usize = 240;
+
+/// A cover shown in the music window: its texture (None while it comes,
+/// or when it did not), and when it was last asked for.
+struct Cover {
+    texture: Option<egui::TextureHandle>,
+    shown: u64,
+}
+
+#[derive(Default)]
+struct Covers {
+    by_url: HashMap<String, Cover>,
+    /// Asks so far: the clock `Cover::shown` counts on.
+    asks: u64,
+}
+
+impl Covers {
+    /// Past MAX_COVERS, the ones not asked for the longest go, down to
+    /// three quarters (so this runs once in a while, not on every ask).
+    fn trim(&mut self) {
+        if self.by_url.len() <= MAX_COVERS {
+            return;
+        }
+        let mut ages: Vec<(u64, String)> = self
+            .by_url
+            .iter()
+            .map(|(url, c)| (c.shown, url.clone()))
+            .collect();
+        ages.sort_unstable();
+        let extra = self.by_url.len() - MAX_COVERS * 3 / 4;
+        for (_, url) in ages.into_iter().take(extra) {
+            self.by_url.remove(&url);
+        }
+    }
+}
 
 /// The artists suggested while typing, for the music window's field.
 #[derive(Clone, Default)]
@@ -310,7 +348,7 @@ impl Music {
             youtube_busy: AtomicBool::new(false),
             youtube_error: Mutex::new(None),
             mixes_checked: AtomicBool::new(false),
-            covers: Mutex::new(HashMap::new()),
+            covers: Mutex::new(Covers::default()),
             suggest: Mutex::new(Suggest::default()),
             sounds,
             personal: AtomicU32::new(1.0f32.to_bits()),
@@ -1314,27 +1352,63 @@ impl Music {
         }
     }
 
-    /// The cover at `url`, once it is here. The first ask fetches it (only
-    /// from Deezer or YouTube); until it comes, and if it does not, `None`.
-    pub fn cover(self: &Arc<Music>, url: &str) -> Option<Arc<egui::ColorImage>> {
+    /// The cover at `url` as a texture, once it is here. The first ask
+    /// fetches it (only from Deezer or YouTube); until it comes, and if it
+    /// does not, `None`. Each ask counts as the cover being shown: the ones
+    /// not shown the longest go first once there are too many.
+    pub fn cover(self: &Arc<Music>, url: &str) -> Option<egui::TextureHandle> {
         {
             let mut covers = self.covers.lock().unwrap_or_else(PoisonError::into_inner);
-            if let Some(c) = covers.get(url) {
-                return c.clone();
+            covers.asks += 1;
+            let now = covers.asks;
+            if let Some(kept) = covers.by_url.get_mut(url) {
+                kept.shown = now;
+                return kept.texture.clone();
             }
-            covers.insert(url.to_owned(), None);
+            covers.by_url.insert(
+                url.to_owned(),
+                Cover {
+                    texture: None,
+                    shown: now,
+                },
+            );
+            covers.trim();
         }
         let (this, url) = (self.clone(), url.to_owned());
         self.rt.spawn(async move {
-            if let Some(img) = catalog::cover(&url).await {
-                this.covers
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .insert(url, Some(img));
-                this.ctx.request_repaint();
+            let Some(img) = catalog::cover(&url).await else {
+                return;
+            };
+            let texture = this.ctx.load_texture(
+                format!("music-cover-{url}"),
+                img,
+                egui::TextureOptions::LINEAR,
+            );
+            // Gone meanwhile (too many came after it): not kept.
+            if let Some(kept) = this
+                .covers
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .by_url
+                .get_mut(&url)
+            {
+                kept.texture = Some(texture);
             }
+            this.ctx.request_repaint();
         });
         None
+    }
+
+    /// How many covers are kept now, and how many of them came (for the
+    /// tests' report).
+    fn covers_kept(&self) -> (usize, usize) {
+        let covers = self.covers.lock().unwrap_or_else(PoisonError::into_inner);
+        let here = covers
+            .by_url
+            .values()
+            .filter(|c| c.texture.is_some())
+            .count();
+        (covers.by_url.len(), here)
     }
 
     /// Puts a song added here in the queue, here and for everyone.
@@ -1434,6 +1508,8 @@ impl Music {
             "lastPlayingMs": t.playing_ms,
             "lastFast": t.fast,
             "solo": self.solo(),
+            "covers": self.covers_kept().0,
+            "coversHere": self.covers_kept().1,
             "autoplay": self.autoplay(),
             "profile": self.with_library(|l| json!({
                 "artists": l.profile.artists.iter().map(|a| a.name.clone()).collect::<Vec<_>>(),
