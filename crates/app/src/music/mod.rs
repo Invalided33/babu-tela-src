@@ -538,7 +538,8 @@ impl Music {
                     if let (Some(now), Some(at)) = (self.queue.now_playing(), msg["at"].as_f64())
                         && now.by == self.who()
                     {
-                        self.restart_at(&now.id, at);
+                        // Where the queue put it, a time it takes.
+                        self.restart_at(&now.id, queue::song_time(at).as_secs_f64());
                     }
                 }
                 Some("m-start") => {

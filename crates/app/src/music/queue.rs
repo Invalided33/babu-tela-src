@@ -295,11 +295,7 @@ impl Queue {
                 } else {
                     State::Playing
                 };
-                let elapsed = msg["at"]
-                    .as_f64()
-                    .filter(|v| v.is_finite() && *v >= 0.0)
-                    .map(Duration::from_secs_f64)
-                    .unwrap_or_default();
+                let elapsed = msg["at"].as_f64().map(song_time).unwrap_or_default();
                 // From an app that knows no volume: as it comes.
                 let volume = msg["volume"]
                     .as_f64()
@@ -394,7 +390,13 @@ impl Queue {
                 let head = g.items.pop_front();
                 let mut rest: Vec<Item> = g.items.drain(..).collect();
                 let before: Vec<String> = rest.iter().map(|i| i.id.clone()).collect();
-                rest.sort_by_key(|i| ids.iter().position(|id| *id == i.id).unwrap_or(usize::MAX));
+                // Each id's place, looked up once: the list comes from
+                // anyone in the call, and may be long.
+                let mut place = std::collections::HashMap::with_capacity(ids.len());
+                for (i, id) in ids.iter().enumerate() {
+                    place.entry(id.as_str()).or_insert(i);
+                }
+                rest.sort_by_key(|i| place.get(i.id.as_str()).copied().unwrap_or(usize::MAX));
                 let changed = rest.iter().map(|i| &i.id).ne(before.iter());
                 g.items.extend(head);
                 g.items.extend(rest);
@@ -420,7 +422,7 @@ impl Queue {
     /// The song playing now goes on from `at` seconds (its DJ starts it
     /// there again and says so with `m-start`).
     pub fn seek(&self, id: &str, at: f64) -> bool {
-        let at = Duration::from_secs_f64(at.max(0.0));
+        let at = song_time(at);
         let changed = {
             let mut g = self.lock();
             match g.items.front() {
@@ -485,7 +487,7 @@ impl Queue {
             match g.items.front() {
                 Some(it) if it.id == id => {
                     g.started_at = Some(Instant::now());
-                    g.offset = Duration::from_secs_f64(at.max(0.0));
+                    g.offset = song_time(at);
                     g.state = State::Playing;
                     true
                 }
@@ -543,6 +545,21 @@ impl Queue {
             "at": elapsed,
             "volume": g.volume,
         })
+    }
+}
+
+/// The longest a song is taken to run (a long live stream, a mix of
+/// hours): a time past it from someone in the call is no song's.
+const SONG_MAX_SECS: f64 = 7.0 * 24.0 * 3600.0;
+
+/// Seconds into a song, as someone in the call said them. Anyone can send
+/// anything, and `Duration::from_secs_f64` stops the app at a number too
+/// big (1e300) or not a number: what is not a song's time is the start.
+pub(super) fn song_time(at: f64) -> Duration {
+    if at.is_finite() && (0.0..=SONG_MAX_SECS).contains(&at) {
+        Duration::from_secs_f64(at)
+    } else {
+        Duration::ZERO
     }
 }
 
