@@ -17,7 +17,9 @@
 //! there says where it comes from, and `cargo xtask modelo` whether Ceva
 //! has published a newer one) and runs in tract, in pure Rust: about
 //! 2 ms per 10 ms on a Ryzen 7 5700X3D, a fifth of one core. Reading and
-//! optimizing it takes a quarter of a second, once.
+//! optimizing it takes a quarter of a second, once. While the microphone
+//! brings nothing but the room's noise it can rest (`Denoiser::rest`):
+//! what it would make of that is silence.
 //!
 //! A crate of its own so that a debug build of the app optimizes it all the
 //! same (the workspace's Cargo.toml asks for that): tract's generic code is
@@ -46,6 +48,11 @@ const BINS: usize = WIN / 2 + 1;
 /// How late the cleaned sound comes out, in samples (50 ms): one hop for
 /// the window, four for the model's look-ahead.
 pub const DELAY: usize = 5 * HOP;
+
+/// How many of the 10 ms it rested through (`Denoiser::rest`) the network
+/// goes over when it runs again, before the 10 ms at hand: what woke it
+/// can come a little after a word began, and the word keeps its start.
+const CATCH_UP: usize = 2;
 
 /// The network, read and optimized: one for every call, each with its own
 /// memory (`Denoiser`).
@@ -148,6 +155,12 @@ pub struct Denoiser {
     /// The output being overlapped; its first 10 ms are done after each
     /// frame.
     overlap: Vec<f32>,
+    /// The last 10 ms that came while it rested, oldest first: the network
+    /// goes over them before the next it runs for.
+    rested: Vec<[f32; HOP]>,
+    /// Older ones were let go: the first of `rested` is only the first
+    /// half of the next window.
+    rested_long: bool,
 }
 
 impl Denoiser {
@@ -171,6 +184,8 @@ impl Denoiser {
             pairs: vec![0.0; 2 * BINS],
             time: vec![0.0; WIN],
             overlap: vec![0.0; WIN],
+            rested: Vec::with_capacity(CATCH_UP + 1),
+            rested_long: false,
         })
     }
 
@@ -179,13 +194,64 @@ impl Denoiser {
         self.memory = self.model.start.clone();
         self.input.fill(0.0);
         self.overlap.fill(0.0);
+        self.rested.clear();
+        self.rested_long = false;
     }
 
     /// 10 ms in (`HOP` samples at `RATE`) and 10 ms out, `DELAY` behind.
-    pub fn process(&mut self, chunk: &[f32], out: &mut [f32]) -> Result<(), String> {
+    /// How many 10 ms the network ran for: one, or a few more right after
+    /// a `rest`.
+    pub fn process(&mut self, chunk: &[f32], out: &mut [f32]) -> Result<usize, String> {
         if chunk.len() != HOP || out.len() != HOP {
             return Err(format!("a rede trabalha de {HOP} em {HOP} amostras"));
         }
+        let mut ran = 1;
+        if !self.rested.is_empty() {
+            let rested = std::mem::take(&mut self.rested);
+            let mut again = rested.as_slice();
+            if std::mem::take(&mut self.rested_long) {
+                // The window's first half: the 10 ms just before.
+                self.input[WIN - HOP..].copy_from_slice(&again[0]);
+                again = &again[1..];
+            }
+            // What these give back is of frames from before the rest (the
+            // network is `DELAY` behind): the room's noise taken away.
+            let mut before = [0f32; HOP];
+            for c in again {
+                self.step(c, &mut before)?;
+            }
+            ran += again.len();
+            self.rested = rested;
+            self.rested.clear();
+        }
+        self.step(chunk, out)?;
+        Ok(ran)
+    }
+
+    /// 10 ms the network does not run for, which have nothing but the
+    /// room's noise in them: what it would make of them is silence. What
+    /// the frames before left to overlap still comes out. Its memory stays
+    /// as it was, and the next `process` goes over the last of these first
+    /// (`CATCH_UP`), so a word that wakes it keeps its start.
+    pub fn rest(&mut self, chunk: &[f32], out: &mut [f32]) -> Result<(), String> {
+        if chunk.len() != HOP || out.len() != HOP {
+            return Err(format!("a rede trabalha de {HOP} em {HOP} amostras"));
+        }
+        if self.rested.len() > CATCH_UP {
+            self.rested.remove(0);
+            self.rested_long = true;
+        }
+        let mut kept = [0f32; HOP];
+        kept.copy_from_slice(chunk);
+        self.rested.push(kept);
+        out.copy_from_slice(&self.overlap[..HOP]);
+        self.overlap.copy_within(HOP.., 0);
+        self.overlap[WIN - HOP..].fill(0.0);
+        Ok(())
+    }
+
+    /// The network's turn with 10 ms.
+    fn step(&mut self, chunk: &[f32], out: &mut [f32]) -> Result<(), String> {
         self.input.copy_within(HOP.., 0);
         self.input[WIN - HOP..].copy_from_slice(chunk);
         for ((f, x), w) in self.frame.iter_mut().zip(&self.input).zip(&self.window) {

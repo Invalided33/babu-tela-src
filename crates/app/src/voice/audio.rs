@@ -6,7 +6,9 @@
 //!
 //! The noise suppression is the one chosen in the settings (`Noise`): a
 //! neural network (denoise.rs) between the echo canceller and the gain, or
-//! WebRTC's own, or none. It can change in the middle of a call.
+//! WebRTC's own, or none. It can change in the middle of a call. The
+//! network rests while the microphone brings nothing but the room's noise
+//! (`Quiet`), which is most of a call.
 //!
 //! The encoder uses DTX: while someone is quiet it produces packets of a
 //! byte or two, which are not sent at all, so a call of many people costs
@@ -904,6 +906,99 @@ const NET_WARMUP: u32 = 200;
 /// little of the microphone's time for the rest: this PC cannot run it.
 const NET_TOO_SLOW_US: f32 = 6_000.0;
 
+/// A frame this much louder than the room (dB) has something in it for
+/// the network: a voice starting, a key, a door. The room's own noise
+/// stays within it (measured on this PC: 99 % of its frames within 4.3 dB
+/// of the quietest).
+const LOUDER_THAN_ROOM_DB: f32 = 6.0;
+
+/// What the network gives back within this much of the room (dB) is
+/// something it kept, a voice; further below, the noise it took away.
+const KEPT_WITHIN_DB: f32 = 10.0;
+
+/// Below this (dB: an RMS of 1/10,000 of full scale) a frame is silence,
+/// whatever the room: a microphone that sends zeros.
+const SILENT_DB: f32 = -80.0;
+
+/// The room's level is the quietest 10 ms of the last second and a half,
+/// kept as the quietest of each quarter of a second: a voice has its
+/// pauses in that time and hardly lifts it, and a fan that came on does
+/// in that time.
+const ROOM_QUARTERS: usize = 6;
+const ROOM_QUARTER: u32 = 25;
+
+/// Half a second with nothing in it before the network rests: the pause
+/// between two words keeps it awake, and the last word comes out whole
+/// (it is `denoise::DELAY` behind).
+const NET_IDLE_AFTER: u32 = 50;
+
+/// Whether the network has anything to do. While the microphone brings
+/// nothing but the room's own noise (once the echo canceller took out
+/// what the speaker played: the call, the music), what the network makes
+/// of it is silence, at a fifth of a core. Anything louder than the room,
+/// or anything the network keeps, wakes it or keeps it awake.
+struct Quiet {
+    /// The quietest 10 ms (dB) of each of the last quarters of a second,
+    /// the newest last; infinite for one with only silence.
+    quarters: [f32; ROOM_QUARTERS],
+    /// The quietest of the quarter going on, and how far into it.
+    quietest: f32,
+    frames: u32,
+    /// 10 ms frames since the last one with something in it.
+    since: u32,
+}
+
+impl Quiet {
+    fn new() -> Quiet {
+        Quiet {
+            quarters: [f32::INFINITY; ROOM_QUARTERS],
+            quietest: f32::INFINITY,
+            frames: 0,
+            since: 0,
+        }
+    }
+
+    /// The room's level (dB); infinite until a frame that is not silence.
+    fn room(&self) -> f32 {
+        self.quarters.iter().copied().fold(self.quietest, f32::min)
+    }
+
+    /// The next 10 ms from the echo canceller, at `db`: whether the
+    /// network can rest through them.
+    fn rests(&mut self, db: f32) -> bool {
+        let room = self.room();
+        let something = db > SILENT_DB && (room.is_infinite() || db > room + LOUDER_THAN_ROOM_DB);
+        if db > SILENT_DB {
+            self.quietest = self.quietest.min(db);
+        }
+        self.frames += 1;
+        if self.frames == ROOM_QUARTER {
+            self.quarters.rotate_left(1);
+            self.quarters[ROOM_QUARTERS - 1] = std::mem::replace(&mut self.quietest, f32::INFINITY);
+            self.frames = 0;
+        }
+        self.since = if something {
+            0
+        } else {
+            self.since.saturating_add(1)
+        };
+        self.since > NET_IDLE_AFTER
+    }
+
+    /// What the network gave back for 10 ms, at `db`.
+    fn heard(&mut self, db: f32) {
+        if db > SILENT_DB && db > self.room() - KEPT_WITHIN_DB {
+            self.since = 0;
+        }
+    }
+}
+
+/// The level of `x` in dB (of its mean square against full scale).
+fn db(x: &[f32]) -> f32 {
+    let power = x.iter().map(|s| s * s).sum::<f32>() / x.len().max(1) as f32;
+    10.0 * power.max(1e-20).log10()
+}
+
 /// The network at work on the microphone, and what goes with it.
 struct Net {
     denoiser: Denoiser,
@@ -915,6 +1010,8 @@ struct Net {
     runs: u32,
     /// Muted: it rests, and starts over when the microphone opens again.
     resting: bool,
+    /// Whether there is anything for it in what comes in.
+    quiet: Quiet,
 }
 
 impl Net {
@@ -935,6 +1032,7 @@ impl Net {
             avg_us: 0.0,
             runs: 0,
             resting: false,
+            quiet: Quiet::new(),
         }
     }
 }
@@ -1081,16 +1179,30 @@ impl Capture {
             sound.fill(0.0);
             return;
         }
-        net.resting = false;
+        if std::mem::take(&mut net.resting) {
+            // Unmuted: awake for whatever comes first.
+            net.quiet.since = 0;
+        }
+        if net.quiet.rests(db(sound)) {
+            let mut out = [0f32; CHUNK];
+            if net.denoiser.rest(sound, &mut out).is_ok() {
+                *sound = out;
+                return;
+            }
+        }
         let started = Instant::now();
         let mut cleaned = [0f32; CHUNK];
-        if let Err(e) = net.denoiser.process(sound, &mut cleaned) {
-            // This 10 ms go as they are; the next ones, through the
-            // standard suppressor.
-            crate::logln!("voz: a rede de supressão de ruído falhou: {e}");
-            self.net_gave_up = true;
-            return;
-        }
+        let ran = match net.denoiser.process(sound, &mut cleaned) {
+            Ok(ran) => ran,
+            Err(e) => {
+                // This 10 ms go as they are; the next ones, through the
+                // standard suppressor.
+                crate::logln!("voz: a rede de supressão de ruído falhou: {e}");
+                self.net_gave_up = true;
+                return;
+            }
+        };
+        net.quiet.heard(db(&cleaned));
         if net
             .gain
             .process_capture_f32(&[&cleaned], &mut [&mut sound[..]])
@@ -1099,7 +1211,8 @@ impl Capture {
             sound.copy_from_slice(&cleaned);
         }
         crate::probe::since("voz.ruido", started);
-        let us = started.elapsed().as_secs_f32() * 1e6;
+        // Right after a rest it went over a few 10 ms: the time of each.
+        let us = started.elapsed().as_secs_f32() * 1e6 / ran as f32;
         // The plain average at first, then one over the last ~2 s.
         net.runs = net.runs.saturating_add(1);
         net.avg_us += (us - net.avg_us) / net.runs.min(NET_WARMUP) as f32;
@@ -1182,6 +1295,13 @@ impl Capture {
         let level = (energy / pcm.len() as f32).sqrt();
         self.shared.my_level.set(level);
         self.shared.loudness(&self.shared.me_loud, level);
+        if energy == 0.0 {
+            // Silence, as the network gives while it rests: nothing to
+            // encode, and nothing to send (DTX would not either), as with
+            // the microphone muted.
+            self.quiet = true;
+            return;
+        }
         let bitrate = self.shared.plan().bitrate;
         if bitrate != self.bitrate
             && self
