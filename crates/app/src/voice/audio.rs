@@ -927,10 +927,17 @@ const SILENT_DB: f32 = -80.0;
 const ROOM_QUARTERS: usize = 6;
 const ROOM_QUARTER: u32 = 25;
 
-/// Half a second with nothing in it before the network rests: the pause
-/// between two words keeps it awake, and the last word comes out whole
-/// (it is `denoise::DELAY` behind).
-const NET_IDLE_AFTER: u32 = 50;
+/// Three seconds with nothing in it before the network rests. Its
+/// recurrent memory takes two seconds or so of the room to settle after a
+/// voice: rested half a second after a sentence (as 0.14.8 did), it woke
+/// for the next one with the last in mind and took away part of its start.
+/// Measured on DPDFNet's evaluation set (speech in Portuguese, steady
+/// noise 20 to 40 dB below it), against the network that never rests: of
+/// 420 starts of a sentence, 3 lost more than 3 dB of their first 200 ms,
+/// one of them 17 dB; resting from three seconds on, none of 363 lost more
+/// than 1 dB. A pause in a conversation keeps it awake; listening, it
+/// rests.
+const NET_IDLE_AFTER: u32 = 300;
 
 /// Whether the network has anything to do. While the microphone brings
 /// nothing but the room's own noise (once the echo canceller took out

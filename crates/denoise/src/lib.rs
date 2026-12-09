@@ -29,7 +29,9 @@ use std::sync::Arc;
 
 use realfft::num_complex::Complex;
 use realfft::{ComplexToReal, RealFftPlanner, RealToComplex};
-use tract_onnx::prelude::{IntoTValue, TValue, Tensor, TypedRunnableModel, TypedSimpleState};
+use tract_onnx::prelude::{
+    IntoTValue, IntoTensor, TValue, Tensor, TypedRunnableModel, TypedSimpleState,
+};
 
 /// dpdfnet2_48khz_hr, as model/NOTICE says.
 const MODEL: &[u8] = include_bytes!("../model/dpdfnet2_48khz_hr_f16.onnx");
@@ -54,6 +56,15 @@ pub const DELAY: usize = 5 * HOP;
 /// can come a little after a word began, and the word keeps its start.
 const CATCH_UP: usize = 2;
 
+/// The network's memory starts with two running means of what came in,
+/// each 10 ms weighing this much in them: of 10·log10(|X|/N + 1e-10) in
+/// each bin, then of |X|/N in the first bins, X the spectrum of the window
+/// and N its length (`follow`; checked against the model as it loads,
+/// `means_follow`). Its input is divided by them, and they follow a change
+/// in a second or two. `rest` keeps them going, so after a long rest they
+/// are the room's as it is then, not as it was when the rest began.
+const NORM_KEEP: f32 = 0.98;
+
 /// The network, read and optimized: one for every call, each with its own
 /// memory (`Denoiser`).
 pub struct Model {
@@ -61,6 +72,12 @@ pub struct Model {
     /// The network's memory before it heard anything: where its two
     /// normalizations start (from the model's metadata), and zeros.
     start: TValue,
+    /// How many bins each of the two running means covers (they open the
+    /// memory, in this order).
+    log_bins: usize,
+    mag_bins: usize,
+    /// Its running means move as `follow` moves them (`means_follow`).
+    rests: bool,
 }
 
 impl Model {
@@ -100,6 +117,8 @@ impl Model {
         if erb.len() != size("erb_norm_state_size")?
             || spec.len() != size("spec_norm_state_size")?
             || erb.len() + spec.len() > total
+            || erb.len() > BINS
+            || spec.len() > BINS
         {
             return Err("o começo da memória do modelo não confere".into());
         }
@@ -116,8 +135,75 @@ impl Model {
         let start = Tensor::from_shape(&[total], &start)
             .map_err(|e| format!("{e:#}"))?
             .into_tvalue();
-        Ok(Model { plan, start })
+        let model = Arc::new(Model {
+            plan,
+            start,
+            log_bins: erb.len(),
+            mag_bins: spec.len(),
+            rests: false,
+        });
+        let rests = means_follow(&model);
+        let mut model = Arc::try_unwrap(model).map_err(|_| "o modelo ficou preso")?;
+        model.rests = rests;
+        Ok(model)
     }
+}
+
+/// The two running means (`NORM_KEEP`), the first `log_bins` of `means`
+/// and then the rest, one 10 ms further: `spectrum` came in.
+fn follow(means: &mut [f32], log_bins: usize, spectrum: &[Complex<f32>]) {
+    let (log, mag) = means.split_at_mut(log_bins);
+    let n = WIN as f32;
+    for (m, x) in log.iter_mut().zip(spectrum) {
+        *m = NORM_KEEP * *m + (1.0 - NORM_KEEP) * 10.0 * (x.norm() / n + 1e-10).log10();
+    }
+    for (m, x) in mag.iter_mut().zip(spectrum) {
+        *m = NORM_KEEP * *m + (1.0 - NORM_KEEP) * x.norm() / n;
+    }
+}
+
+/// Whether the model's running means move as `follow` moves them, over
+/// ten frames of a tone in noise: a model whose means work otherwise
+/// (a new one from Ceva) never rests.
+fn means_follow(model: &Arc<Model>) -> bool {
+    let Ok(mut d) = Denoiser::new(model.clone()) else {
+        return false;
+    };
+    let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+    let mut out = [0f32; HOP];
+    for t in 0..10 {
+        let chunk: Vec<f32> = (0..HOP)
+            .map(|i| {
+                seed ^= seed << 13;
+                seed ^= seed >> 7;
+                seed ^= seed << 17;
+                let hiss = ((seed >> 11) as f32 / (1u64 << 53) as f32 - 0.5) * 0.02;
+                let s = (t * HOP + i) as f32 / RATE as f32;
+                hiss + 0.1 * (std::f32::consts::TAU * 440.0 * s).sin()
+            })
+            .collect();
+        let (Ok(mut want), Ok(_)) = (d.means_now(), d.process(&chunk, &mut out)) else {
+            return false;
+        };
+        if d.window_spectrum().is_err() {
+            return false;
+        }
+        follow(&mut want, model.log_bins, &d.spectrum);
+        let Ok(got) = d.means_now() else {
+            return false;
+        };
+        let close = want.iter().zip(&got).enumerate().all(|(k, (w, g))| {
+            if k < model.log_bins {
+                (w - g).abs() < 1e-3
+            } else {
+                (w - g).abs() <= 1e-3 * w.abs().max(g.abs()) + 1e-9
+            }
+        });
+        if !close {
+            return false;
+        }
+    }
+    true
 }
 
 /// The Vorbis window: its square and the square of its other half add up
@@ -155,12 +241,13 @@ pub struct Denoiser {
     /// The output being overlapped; its first 10 ms are done after each
     /// frame.
     overlap: Vec<f32>,
-    /// The last 10 ms that came while it rested, oldest first: the network
-    /// goes over them before the next it runs for.
+    /// The last 10 ms that came while it rested (at most `CATCH_UP`),
+    /// oldest first: the network goes over them before the next it runs
+    /// for. The ones before them are in `input` and `means`.
     rested: Vec<[f32; HOP]>,
-    /// Older ones were let go: the first of `rested` is only the first
-    /// half of the next window.
-    rested_long: bool,
+    /// While it rests: the two running means of the memory, kept going
+    /// with what came in, back in the memory once it runs again.
+    means: Option<Vec<f32>>,
 }
 
 impl Denoiser {
@@ -184,8 +271,8 @@ impl Denoiser {
             pairs: vec![0.0; 2 * BINS],
             time: vec![0.0; WIN],
             overlap: vec![0.0; WIN],
-            rested: Vec::with_capacity(CATCH_UP + 1),
-            rested_long: false,
+            rested: Vec::with_capacity(CATCH_UP),
+            means: None,
         })
     }
 
@@ -195,7 +282,7 @@ impl Denoiser {
         self.input.fill(0.0);
         self.overlap.fill(0.0);
         self.rested.clear();
-        self.rested_long = false;
+        self.means = None;
     }
 
     /// 10 ms in (`HOP` samples at `RATE`) and 10 ms out, `DELAY` behind.
@@ -206,21 +293,25 @@ impl Denoiser {
             return Err(format!("a rede trabalha de {HOP} em {HOP} amostras"));
         }
         let mut ran = 1;
-        if !self.rested.is_empty() {
-            let rested = std::mem::take(&mut self.rested);
-            let mut again = rested.as_slice();
-            if std::mem::take(&mut self.rested_long) {
-                // The window's first half: the 10 ms just before.
-                self.input[WIN - HOP..].copy_from_slice(&again[0]);
-                again = &again[1..];
+        if let Some(means) = self.means.take() {
+            // The running means as if it had heard the rest itself.
+            let mut memory = self.memory.clone().into_tensor();
+            {
+                let mut ram = memory
+                    .try_as_plain_ram_mut()
+                    .map_err(|e| format!("{e:#}"))?;
+                let values = ram.as_slice_mut::<f32>().map_err(|e| format!("{e:#}"))?;
+                values[..means.len()].copy_from_slice(&means);
             }
+            self.memory = memory.into_tvalue();
             // What these give back is of frames from before the rest (the
             // network is `DELAY` behind): the room's noise taken away.
+            let rested = std::mem::take(&mut self.rested);
             let mut before = [0f32; HOP];
-            for c in again {
+            for c in &rested {
                 self.step(c, &mut before)?;
             }
-            ran += again.len();
+            ran += rested.len();
             self.rested = rested;
             self.rested.clear();
         }
@@ -230,16 +321,24 @@ impl Denoiser {
 
     /// 10 ms the network does not run for, which have nothing but the
     /// room's noise in them: what it would make of them is silence. What
-    /// the frames before left to overlap still comes out. Its memory stays
-    /// as it was, and the next `process` goes over the last of these first
-    /// (`CATCH_UP`), so a word that wakes it keeps its start.
+    /// the frames before left to overlap still comes out. The rest of its
+    /// memory stays as it was, the running means it divides by go on as
+    /// if it heard these (`NORM_KEEP`), and the next `process` goes over
+    /// the last of these first (`CATCH_UP`), so a word that wakes it keeps
+    /// its start.
     pub fn rest(&mut self, chunk: &[f32], out: &mut [f32]) -> Result<(), String> {
         if chunk.len() != HOP || out.len() != HOP {
             return Err(format!("a rede trabalha de {HOP} em {HOP} amostras"));
         }
-        if self.rested.len() > CATCH_UP {
-            self.rested.remove(0);
-            self.rested_long = true;
+        if !self.model.rests {
+            return Err("este modelo não descansa".into());
+        }
+        if self.means.is_none() {
+            self.means = Some(self.means_now()?);
+        }
+        if self.rested.len() == CATCH_UP {
+            let oldest = self.rested.remove(0);
+            self.heard(&oldest)?;
         }
         let mut kept = [0f32; HOP];
         kept.copy_from_slice(chunk);
@@ -248,6 +347,41 @@ impl Denoiser {
         self.overlap.copy_within(HOP.., 0);
         self.overlap[WIN - HOP..].fill(0.0);
         Ok(())
+    }
+
+    /// 10 ms the network rested through, into the window and the running
+    /// means, as the network would have taken them.
+    fn heard(&mut self, chunk: &[f32]) -> Result<(), String> {
+        self.input.copy_within(HOP.., 0);
+        self.input[WIN - HOP..].copy_from_slice(chunk);
+        self.window_spectrum()?;
+        let log_bins = self.model.log_bins;
+        if let Some(means) = self.means.as_mut() {
+            follow(means, log_bins, &self.spectrum);
+        }
+        Ok(())
+    }
+
+    /// The spectrum of the 20 ms in `input`, under the window, in
+    /// `spectrum`.
+    fn window_spectrum(&mut self) -> Result<(), String> {
+        for ((f, x), w) in self.frame.iter_mut().zip(&self.input).zip(&self.window) {
+            *f = x * w;
+        }
+        self.forward
+            .process_with_scratch(&mut self.frame, &mut self.spectrum, &mut self.scratch)
+            .map_err(|e| e.to_string())
+    }
+
+    /// The running means at the start of the memory.
+    fn means_now(&self) -> Result<Vec<f32>, String> {
+        let n = self.model.log_bins + self.model.mag_bins;
+        let memory = self
+            .memory
+            .try_as_plain_ram()
+            .and_then(|m| m.as_slice::<f32>())
+            .map_err(|e| format!("{e:#}"))?;
+        Ok(memory[..n].to_vec())
     }
 
     /// The network's turn with 10 ms.
