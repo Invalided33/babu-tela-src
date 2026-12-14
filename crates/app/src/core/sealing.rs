@@ -356,7 +356,7 @@ impl Core {
             Some(x) if x > chrono::Utc::now().timestamp_millis() => self.expire_at(cid, id, x),
             Some(_) => {
                 self.expiring.remove(&id);
-                self.message_gone(cid, id);
+                self.message_expired(cid, id);
             }
             // Not on screen now: when it comes again, it is opened (and
             // dropped, its time being up) like any other.

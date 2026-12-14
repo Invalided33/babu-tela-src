@@ -1810,6 +1810,7 @@ impl Smoke {
                             .and_then(|c| core.msgs.get(&c))
                             .map(|st| st.list.len())
                     );
+                    note["dust"] = core.dust.report();
                 }
             }
             // Closes the floating menu or picker that is open.

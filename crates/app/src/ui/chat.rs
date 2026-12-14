@@ -1472,17 +1472,48 @@ fn messages(
         }
         let mut prev: Option<&Message> = None;
         let mut last_day = String::new();
-        for m in &st.list {
+        // Where messages turned to dust were, closing (dust.rs): before a
+        // later day's line, after their own day's.
+        let rooms = core.dust.rooms(cid);
+        let mut rooms = rooms.iter().peekable();
+        let mut list = st.list.iter().peekable();
+        while let Some(m) = list.next() {
             let day = fmt_day(m.created);
-            if day != last_day {
+            while let Some(r) = rooms.next_if(|r| r.id < m.id && r.day != day) {
+                ui.add_space(r.height);
+            }
+            let above_line = ui.cursor().top();
+            let new_day = day != last_day;
+            if new_day {
                 day_line(ui, &day);
                 last_day = day;
                 prev = None;
             }
-            message(ui, core, m, prev, s, perms, dm, editing, acts);
+            while let Some(r) = rooms.next_if(|r| r.id < m.id) {
+                ui.add_space(r.height);
+            }
+            // Its time came: drawn as it is, once more, for its picture.
+            let still = core.dust.waiting(m.id);
+            let top = ui.cursor().top();
+            let rect = message(ui, core, m, prev, s, perms, dm, editing, acts, still);
+            if still {
+                // The only one of its day takes the day's line with it.
+                let alone = new_day && list.peek().is_none_or(|n| fmt_day(n.created) != last_day);
+                let from = if alone { above_line } else { top };
+                let shown = rect
+                    .map(|r| if alone { r.with_min_y(above_line) } else { r })
+                    .map(|r| r.intersect(ui.clip_rect()))
+                    .filter(|r| r.is_positive());
+                let room = ui.cursor().top() - from;
+                core.dust.seen(ui.ctx(), m.id, shown, room, &last_day);
+            }
             prev = Some(m);
         }
+        for r in rooms {
+            ui.add_space(r.height);
+        }
         ui.add_space(8.0);
+        core.dust.paint(ui, cid);
         if stick {
             ui.scroll_to_cursor(Some(Align::BOTTOM));
         }
@@ -1525,6 +1556,9 @@ fn day_line(ui: &mut Ui, day: &str) {
     ui.add_space(6.0);
 }
 
+/// One message of the list, and where it shows (none for a blocked
+/// author's). `still`: as it is, without what the pointer brings up (its
+/// picture is about to be taken, dust.rs).
 #[allow(clippy::too_many_arguments)]
 fn message(
     ui: &mut Ui,
@@ -1536,7 +1570,8 @@ fn message(
     dm: bool,
     editing: &mut Option<Editing>,
     acts: &mut Acts,
-) {
+    still: bool,
+) -> Option<Rect> {
     let me = core.me_id();
     let author_id = m.author_id();
     if core.blocks.contains(&author_id) && !core.revealed.contains(&m.id) {
@@ -1551,7 +1586,7 @@ fn message(
                 });
             }
         });
-        return;
+        return None;
     }
     let grouped = prev.is_some_and(|p| m.groups_with(p));
     let mine = author_id == me && me != 0;
@@ -1758,7 +1793,7 @@ fn message(
     let rect = Rect::from_x_y_ranges(full_x, top..=inner.response.rect.bottom() + 2.0);
     // The toolbar sticks out above the message; hovering it keeps it open.
     let bar = tools_rect(rect, tool_count(m, mine, can_delete, dm));
-    let hovered = ui.rect_contains_pointer(rect) || ui.rect_contains_pointer(bar);
+    let hovered = !still && (ui.rect_contains_pointer(rect) || ui.rect_contains_pointer(bar));
     let bg = if highlight {
         Some(ACCENT_SOFT())
     } else if hovered {
@@ -1793,6 +1828,7 @@ fn message(
     if hovered && !editing_this && !m.pending {
         tools(ui, rect, m, mine, can_delete, dm, acts);
     }
+    Some(rect)
 }
 
 /// The edit box that replaces a message being edited.

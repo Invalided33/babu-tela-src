@@ -509,6 +509,13 @@ pub fn is_visible(hwnd: isize) -> bool {
     !hwnd.is_null() && unsafe { IsWindowVisible(hwnd) != 0 }
 }
 
+/// Whether the window can be seen: shown, and not minimized.
+pub fn on_screen(hwnd: isize) -> bool {
+    let hwnd = hwnd as HWND;
+    // SAFETY: read-only queries on a window handle.
+    !hwnd.is_null() && unsafe { IsWindowVisible(hwnd) != 0 && IsIconic(hwnd) == 0 }
+}
+
 /// Whether the window fills the screen (maximized), for the tests.
 pub fn is_maximized(hwnd: isize) -> bool {
     let hwnd = hwnd as HWND;

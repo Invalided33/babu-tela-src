@@ -22,6 +22,7 @@ mod clip;
 mod core;
 mod devices;
 mod direct;
+mod dust;
 mod e2e;
 mod emoji;
 mod emoji_font;

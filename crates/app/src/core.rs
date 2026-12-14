@@ -653,6 +653,12 @@ pub enum Msg {
         cid: i64,
         id: i64,
     },
+    /// A message turning to dust has waited for its picture long enough
+    /// (dust.rs): it goes anyway, frames or not.
+    DustDue {
+        cid: i64,
+        id: i64,
+    },
     /// A board of tasks came, its key set up (core/tasks.rs).
     Board {
         cid: i64,
@@ -851,6 +857,8 @@ pub struct Core {
     day_done: i64,
     /// Messages whose time to go is already waited for (`schedule_expiry`).
     expiring: HashSet<i64>,
+    /// The messages that turn to dust as their time comes (dust.rs).
+    pub dust: crate::dust::Dust,
     /// The boards of tasks opened, by channel (core/tasks.rs).
     pub boards: HashMap<i64, tasks::Board>,
     /// The number of the last edit of an item of a board.
@@ -1302,6 +1310,7 @@ impl Core {
             day_round: 0,
             day_done: i64::MIN,
             expiring: HashSet::new(),
+            dust: crate::dust::Dust::default(),
             boards: HashMap::new(),
             task_seq: 0,
             waiting: Vec::new(),
@@ -1450,6 +1459,11 @@ impl Core {
     pub fn pump(&mut self) {
         while let Ok(msg) = self.rx.try_recv() {
             self.handle(msg);
+        }
+        // Messages whose picture was taken turn to dust: they go now, and
+        // their dust flies where they were (dust.rs).
+        for (cid, id) in self.dust.tick(&self.ctx, crate::theme::BG2()) {
+            self.message_gone(cid, id);
         }
         // A task's window: what changed on its board, and its edits once
         // the typing stops (core/tasks.rs).
@@ -1671,6 +1685,11 @@ impl Core {
                 }
             }
             Msg::Expire { cid, id } => self.expire(cid, id),
+            Msg::DustDue { cid, id } => {
+                if self.dust.give_up(id) {
+                    self.message_gone(cid, id);
+                }
+            }
             Msg::Board { cid, result } => self.board_loaded(cid, result),
             Msg::BoardKeys(cid) => self.board_keys(cid),
             Msg::TaskSaved {
@@ -2578,7 +2597,21 @@ impl Core {
             "MESSAGE_DELETE" => {
                 let id = d.get("id").and_then(Value::as_i64).unwrap_or(0);
                 let cid = d.get("channel_id").and_then(Value::as_i64).unwrap_or(0);
-                self.message_gone(cid, id);
+                // The server's round at a message's time, ahead of this
+                // PC's (its clock a little behind): dust too. One already
+                // turning to dust goes with its dust.
+                let due = self
+                    .msgs
+                    .get(&cid)
+                    .and_then(|st| st.list.iter().find(|m| m.id == id))
+                    .and_then(|m| m.body.as_ref()?.x)
+                    .is_some_and(|x| x <= chrono::Utc::now().timestamp_millis() + 5_000);
+                if due {
+                    self.expiring.remove(&id);
+                    self.message_expired(cid, id);
+                } else if !self.dust.waiting(id) {
+                    self.message_gone(cid, id);
+                }
             }
             "TYPING" => {
                 let cid = d.get("channelId").and_then(Value::as_i64).unwrap_or(0);
@@ -2978,6 +3011,35 @@ impl Core {
                 res,
             }
         });
+    }
+
+    /// A message whose time came: with its conversation on screen it turns
+    /// to dust, as in Telegram, and goes as soon as its picture is taken
+    /// for that (dust.rs); otherwise it just goes.
+    pub(super) fn message_expired(&mut self, cid: i64, id: i64) {
+        if self.dust.has(id) {
+            return;
+        }
+        // (Under a dialog or a menu, its picture would take them too.)
+        let shown = self.view.channel() == Some(cid)
+            && self.modal.is_none()
+            && self.pop.is_none()
+            && self.editing.as_ref().is_none_or(|e| e.id != id)
+            && self
+                .msgs
+                .get(&cid)
+                .is_some_and(|st| st.list.iter().any(|m| m.id == id))
+            && self.shell.hwnd().is_some_and(crate::winsys::on_screen);
+        if shown && self.dust.start(cid, id) {
+            // Frames or not, it does not stay past this.
+            self.spawn(async move {
+                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+                Msg::DustDue { cid, id }
+            });
+            self.ctx.request_repaint();
+        } else {
+            self.message_gone(cid, id);
+        }
     }
 
     /// A message deleted, or whose time came: it goes from the screen, with
