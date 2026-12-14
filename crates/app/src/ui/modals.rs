@@ -117,7 +117,12 @@ fn body(ui: &mut Ui, core: &mut Core, m: &mut Modal, focus: bool, acts: &mut Act
             category,
         } => edit_channel(ui, core, *cid, name, topic, category, focus, acts),
         Modal::Invite { code } => invite(ui, core, code, acts),
-        Modal::Ttl { cid } => ttl(ui, core, *cid, acts),
+        Modal::Ttl {
+            cid,
+            amount,
+            unit,
+            error,
+        } => ttl(ui, core, *cid, amount, unit, error, acts),
         // Drawn by `server_settings::draw`.
         Modal::ServerSettings { .. } => {}
         Modal::Notify { sid } => super::server_settings::notify_dialog(ui, core, *sid, acts),
@@ -376,10 +381,9 @@ fn add_server(
         let (code, secret) = crate::e2e::members::parse_link(code);
         let code = net::escape(&code);
         acts.later(move |c| {
-            c.joining = secret;
             c.call(
                 Req::post(format!("/invites/{code}/join")),
-                Then::Arrive,
+                Then::Join { secret, card: None },
                 ErrTo::Form(FormId::JoinServer),
             )
         });
@@ -794,23 +798,34 @@ pub fn tor_text(status: &crate::tor::Status) -> String {
 }
 
 /// How long the messages of a conversation last (sealing.rs `set_ttl`).
-fn ttl(ui: &mut Ui, core: &Core, cid: i64, acts: &mut Acts) {
+/// How long the messages of a conversation last: off, a day, a week or a
+/// month, or a time of one's own from a minute to a year (ttl.rs), as
+/// Telegram has it.
+fn ttl(
+    ui: &mut Ui,
+    core: &Core,
+    cid: i64,
+    amount: &mut String,
+    unit: &mut usize,
+    error: &mut bool,
+    acts: &mut Acts,
+) {
     widgets::h3(ui, t!("modal.ttl_title"));
     widgets::sub(ui, t!("modal.ttl_body1"));
     widgets::sub(ui, t!("modal.ttl_body2"));
     ui.add_space(12.0);
     let now = core.ttl_of(cid);
-    ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 8.0;
-        for (secs, label) in [
-            (0, t!("modal.ttl_off")),
-            (86_400, t!("modal.ttl_1day")),
-            (7 * 86_400, t!("modal.ttl_7days")),
-        ] {
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
+        for secs in crate::ttl::PRESETS {
+            let label = match secs {
+                0 => t!("modal.ttl_off").to_owned(),
+                secs => crate::ttl::text(secs),
+            };
             let text = if secs == now {
                 format!("✓ {label}")
             } else {
-                label.to_owned()
+                label
             };
             let button = if secs == now {
                 Button::primary(&text)
@@ -826,6 +841,55 @@ fn ttl(ui: &mut Ui, core: &Core, cid: i64, acts: &mut Acts) {
             }
         }
     });
+    ui.add_space(14.0);
+    // A time of one's own: an amount and a unit.
+    let custom = now > 0 && !crate::ttl::PRESETS.contains(&now);
+    let title = if custom {
+        tf!("modal.ttl_custom_now", time = crate::ttl::text(now))
+    } else {
+        t!("modal.ttl_custom").to_owned()
+    };
+    ui.label(
+        egui::RichText::new(title.to_uppercase())
+            .font(theme::bold(12.0))
+            .color(MUTED())
+            .extra_letter_spacing(0.5),
+    );
+    ui.add_space(4.0);
+    let wanted = crate::ttl::of(amount, *unit);
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 8.0;
+        ui.allocate_ui(vec2(90.0, 36.0), |ui| {
+            let typed = widgets::input(ui, amount, 3, false, "1");
+            crate::smoke::target(|| "prazo-quantidade".into(), typed.rect);
+            if typed.changed() {
+                *error = false;
+            }
+        });
+        let before = *unit;
+        ComboBox::from_id_salt(("ttl-unit", cid))
+            .width(140.0)
+            .selected_text(crate::ttl::unit_name(*unit))
+            .show_ui(ui, |ui| {
+                for i in 0..crate::ttl::UNITS.len() {
+                    ui.selectable_value(unit, i, crate::ttl::unit_name(i));
+                }
+            });
+        if *unit != before {
+            *error = false;
+        }
+        if Button::primary(t!("modal.ttl_use")).show(ui).clicked() {
+            match wanted {
+                Some(secs) if secs == now => acts.later(Core::close_modal),
+                Some(secs) => acts.later(move |c| c.set_ttl(cid, secs)),
+                None => *error = true,
+            }
+        }
+    });
+    if *error {
+        ui.add_space(6.0);
+        ui.label(egui::RichText::new(t!("modal.ttl_range")).color(DANGER));
+    }
     foot(ui, |ui| {
         if Button::ghost(t!("common.close")).show(ui).clicked() {
             acts.later(Core::close_modal);

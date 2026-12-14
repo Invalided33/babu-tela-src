@@ -48,6 +48,7 @@ mod sounds;
 mod theme;
 mod tor;
 mod tray;
+mod ttl;
 mod ui;
 mod update;
 mod voice;

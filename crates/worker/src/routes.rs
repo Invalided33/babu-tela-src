@@ -174,6 +174,8 @@ pub const ROUTES: &[(&str, &str, bool, Handler)] = &[
     ("DELETE", "/api/servers/{sid}/bans/{uid}", true, unban),
     // invites
     ("POST", "/api/servers/{sid}/invites", true, create_invite),
+    // what an invite leads to, for the card of a message with it
+    ("GET", "/api/invites/{code}", true, invite_info),
     ("POST", "/api/invites/{code}/join", true, join),
     // messages
     ("GET", "/api/channels/{cid}/messages", true, list_messages),
@@ -220,6 +222,9 @@ pub const ROUTES: &[(&str, &str, bool, Handler)] = &[
     // messages that disappear: the conversation's timer, the keys of the day
     ("PUT", "/api/channels/{cid}/ttl", true, set_ttl),
     ("PUT", "/api/e2e/prekeys", true, crate::e2e::put_prekeys),
+    ("PUT", "/api/e2e/slots", true, crate::e2e::put_slots),
+    ("GET", "/api/e2e/slots", true, crate::e2e::get_slots),
+    ("DELETE", "/api/e2e/slots", true, crate::e2e::delete_slots),
     (
         "POST",
         "/api/e2e/log/release",
@@ -414,6 +419,13 @@ fn delete_account(st: &mut State, q: &mut Req) -> ApiResult {
             .map_or(0, |o| o.int("user_id"));
         dms.push((cid, other));
     }
+    // Whoever was in a call with this account in one of those
+    // conversations, about to go, leaves it too.
+    for &(cid, other) in &dms {
+        if other != 0 && st.voice_channel_of(other) == cid {
+            st.voice_leave(other)?;
+        }
+    }
     let audience: Vec<i64> = st
         .related(uid)?
         .into_iter()
@@ -498,6 +510,14 @@ fn delete_account(st: &mut State, q: &mut Req) -> ApiResult {
             "DELETE FROM e2e_sessions WHERE user_id = ? OR sender_id = ?",
             params![uid, uid],
         )?;
+        st.db.run(
+            "DELETE FROM e2e_seals WHERE user_id = ? OR sender_id = ?",
+            params![uid, uid],
+        )?;
+        st.db
+            .run("DELETE FROM e2e_slots WHERE user_id = ?", params![uid])?;
+        st.db
+            .run("DELETE FROM e2e_devices WHERE user_id = ?", params![uid])?;
         // The copies of boards' keys sealed for it (those it sealed for
         // others stay: the boards it had get a new key).
         crate::tasks::forget_user(&st.db, uid)?;
@@ -900,15 +920,22 @@ fn delete_channel(st: &mut State, q: &mut Req) -> ApiResult {
     ok()
 }
 
-/// How long the messages of a conversation last: for good (0), a day or
-/// seven. In a direct one, either of the two decides; in a server's
-/// channel, whoever manages channels. The messages already there keep
-/// theirs; the apps say what changed (crates/app/src/e2e/mod.rs keys the
-/// new ones so that they can no longer be read once they are gone).
+/// The shortest and the longest time the messages of a conversation may
+/// last when they disappear (s): a minute, and a year, as Telegram's
+/// longest. The apps' keys of slots of time reach that far (e2e.rs
+/// `SLOT_AHEAD`).
+const MIN_TTL: i64 = 60;
+const MAX_TTL: i64 = 365 * 86_400;
+
+/// How long the messages of a conversation last: for good (0), or from a
+/// minute to a year. In a direct one, either of the two decides; in a
+/// server's channel, whoever manages channels. The messages already there
+/// keep theirs; the apps say what changed (crates/app/src/e2e/mod.rs keys
+/// the new ones so that they can no longer be read once they are gone).
 fn set_ttl(st: &mut State, q: &mut Req) -> ApiResult {
     let a = st.access(q.uid, q.param("cid")?)?;
     let ttl = to_int(q.get("ttl"))?;
-    if ![0, 86_400, 7 * 86_400].contains(&ttl) {
+    if ttl != 0 && !(MIN_TTL..=MAX_TTL).contains(&ttl) {
         return fail(400, "Tempo inválido");
     }
     if let Some(srv) = &a.srv {
@@ -1202,6 +1229,49 @@ fn create_invite(st: &mut State, q: &mut Req) -> ApiResult {
     Ok(json!({ "code": code }))
 }
 
+/// What invite `code` leads to, for the card a message with it shows in the
+/// app: the server's name, picture and colour, whether it is private, and
+/// how many are in it and online. No more than whoever has the invite sees
+/// by using it: an open server in full, a private one's name, picture and
+/// colour while they wait (`outgoing_requests`). The code alone comes here,
+/// never the link's secret. An unknown code is an answer too (`found`
+/// false), apart from a server too old for this route (404).
+fn invite_info(st: &mut State, q: &mut Req) -> ApiResult {
+    st.limit(&format!("invite-info:{}", q.uid), 60, MINUTE)?;
+    let code = q.raw_param("code").trim().to_owned();
+    let found = if crate::e2e::is_b64(&code, 6) {
+        st.db.get(
+            "SELECT s.id, s.name, s.color, s.icon, s.private FROM invites i
+              JOIN servers s ON s.id = i.server_id WHERE i.code = ?",
+            params![code],
+        )?
+    } else {
+        None
+    };
+    let Some(srv) = found else {
+        return Ok(json!({ "found": false }));
+    };
+    let sid = srv.int("id");
+    let members = ids(
+        &st.db.all(
+            "SELECT user_id FROM members WHERE server_id = ?",
+            params![sid],
+        )?,
+        "user_id",
+    );
+    // As the members see each other: someone invisible is offline.
+    let online = members
+        .iter()
+        .filter(|&&uid| st.status_of(uid) != "offline")
+        .count();
+    Ok(json!({
+        "found": true,
+        "id": sid, "name": srv.val("name"), "color": srv.val("color"), "icon": srv.val("icon"),
+        "private": srv.int("private") != 0,
+        "members": members.len(), "online": online,
+    }))
+}
+
 fn join(st: &mut State, q: &mut Req) -> ApiResult {
     st.limit(&format!("join:{}", q.uid), 20, HOUR)?;
     let code = q
@@ -1415,8 +1485,9 @@ pub(crate) fn send_message(st: &mut State, q: &mut Req) -> ApiResult {
     if !nonce.is_empty()
         && let Some(row) = st.db.get(
             "SELECT m.* FROM sent s JOIN messages m ON m.id = s.message_id
-             WHERE s.user_id = ? AND s.nonce = ? AND m.channel_id = ?",
-            params![q.uid, nonce, c.int("id")],
+             WHERE s.user_id = ? AND s.nonce = ? AND m.channel_id = ?
+               AND (m.gone_at IS NULL OR m.gone_at > ?)",
+            params![q.uid, nonce, c.int("id"), now()],
         )?
     {
         let mut m = st.serialize(&row)?;
@@ -1878,6 +1949,14 @@ fn block(st: &mut State, q: &mut Req) -> ApiResult {
     let (a, b) = pair(q.uid, other);
     st.db
         .run("DELETE FROM friends WHERE a = ? AND b = ?", params![a, b])?;
+    // A call of the two in their direct conversation ends.
+    for cid in [st.voice_channel_of(q.uid), st.voice_channel_of(other)] {
+        if cid != 0 && st.dm_peer(cid, q.uid)? == other {
+            for uid in st.voice_members(cid) {
+                st.voice_leave(uid)?;
+            }
+        }
+    }
     st.emit_friend(q.uid, other)?;
     st.emit_friend(other, q.uid)?;
     st.send(q.uid, "BLOCKS", &json!({ "ids": st.block_list(q.uid)? }));

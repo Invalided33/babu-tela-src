@@ -563,7 +563,10 @@ fn profile_card(ui: &mut Ui, core: &Core, sid: i64, name: &str, card: Rect) {
     ui.painter().text(
         pos2(x2 + 12.0, y),
         Align2::LEFT_TOP,
-        tf!("server.members_n", n = s.members.len()),
+        match s.members.len() {
+            1 => t!("server.members_one").to_owned(),
+            n => tf!("server.members_n", n = n),
+        },
         theme::small(),
         MUTED(),
     );

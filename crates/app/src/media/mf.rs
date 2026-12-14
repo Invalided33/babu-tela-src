@@ -9,20 +9,21 @@ use std::sync::atomic::Ordering;
 use std::sync::mpsc::{Receiver, TryRecvError};
 
 use windows::Win32::Media::MediaFoundation::{
-    IMFDXGIDeviceManager, IMFMediaType, IMFSourceReader, MF_MT_AUDIO_NUM_CHANNELS,
-    MF_MT_AUDIO_SAMPLES_PER_SECOND, MF_MT_DEFAULT_STRIDE, MF_MT_FRAME_SIZE,
-    MF_MT_GEOMETRIC_APERTURE, MF_MT_MAJOR_TYPE, MF_MT_MINIMUM_DISPLAY_APERTURE, MF_MT_SUBTYPE,
-    MF_PD_DURATION, MF_SOURCE_READER_ALL_STREAMS, MF_SOURCE_READER_ANY_STREAM,
+    IMFAttributes, IMFDXGIDeviceManager, IMFMediaType, IMFSourceReader, MF_BYTESTREAM_CONTENT_TYPE,
+    MF_MT_AUDIO_NUM_CHANNELS, MF_MT_AUDIO_SAMPLES_PER_SECOND, MF_MT_DEFAULT_STRIDE,
+    MF_MT_FRAME_SIZE, MF_MT_GEOMETRIC_APERTURE, MF_MT_MAJOR_TYPE, MF_MT_MINIMUM_DISPLAY_APERTURE,
+    MF_MT_SUBTYPE, MF_PD_DURATION, MF_SOURCE_READER_ALL_STREAMS, MF_SOURCE_READER_ANY_STREAM,
     MF_SOURCE_READER_D3D_MANAGER, MF_SOURCE_READER_ENABLE_ADVANCED_VIDEO_PROCESSING,
     MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING, MF_SOURCE_READER_FIRST_AUDIO_STREAM,
     MF_SOURCE_READER_FIRST_VIDEO_STREAM, MF_SOURCE_READER_MEDIASOURCE,
     MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED, MF_SOURCE_READERF_ENDOFSTREAM, MF_VERSION,
-    MFAudioFormat_Float, MFCreateAttributes, MFCreateMediaType, MFCreateSourceReaderFromURL,
-    MFMediaType_Audio, MFMediaType_Video, MFSTARTUP_FULL, MFShutdown, MFStartup, MFVideoArea,
-    MFVideoFormat_RGB32,
+    MFAudioFormat_Float, MFCreateAttributes, MFCreateMFByteStreamOnStream, MFCreateMediaType,
+    MFCreateSourceReaderFromByteStream, MFCreateSourceReaderFromURL, MFMediaType_Audio,
+    MFMediaType_Video, MFSTARTUP_FULL, MFShutdown, MFStartup, MFVideoArea, MFVideoFormat_RGB32,
 };
 use windows::Win32::System::Com::StructuredStorage::PROPVARIANT;
-use windows::core::{GUID, HSTRING};
+use windows::Win32::UI::Shell::SHCreateMemStream;
+use windows::core::{GUID, HSTRING, Interface};
 
 use super::output::Feed;
 use super::{Cmd, Frame, MAX_FRAMES, MAX_H, MAX_W, Shared};
@@ -32,12 +33,41 @@ use crate::sounds::Sounds;
 /// Media Foundation counts time in 100 ns units.
 const TICKS: f64 = 10_000_000.0;
 
-/// Plays `source`: a file's path, or an http(s) address, which Media
-/// Foundation reads itself, asking the server for the pieces it needs as it
-/// plays and seeks (so a long video starts at once). False when it could not
-/// even be opened, so the caller can try another way; anything that goes
-/// wrong later is reported on `shared`.
-pub fn run(source: &str, shared: &Arc<Shared>, cmds: &Receiver<Cmd>, sounds: &Arc<Sounds>) -> bool {
+/// What a video is read from.
+#[derive(Clone, Copy)]
+pub enum Input<'a> {
+    /// A file's path, or an http(s) address, which Media Foundation reads
+    /// itself, asking the server for the pieces it needs as it plays and
+    /// seeks (so a long video starts at once).
+    Address(&'a str),
+    /// The whole file, decrypted in memory (a message's video: nothing of
+    /// it on disk), and its kind (`mime_of`).
+    Bytes(&'a [u8], &'a str),
+}
+
+/// The container a video's file name says, as Media Foundation is told it
+/// when it reads from memory (without a name to go by).
+pub fn mime_of(ext: &str) -> &'static str {
+    match ext {
+        "mov" => "video/quicktime",
+        "webm" => "video/webm",
+        "mkv" => "video/x-matroska",
+        "avi" => "video/x-msvideo",
+        "wmv" => "video/x-ms-wmv",
+        "3gp" => "video/3gpp",
+        _ => "video/mp4",
+    }
+}
+
+/// Plays `source`. False when it could not even be opened, so the caller
+/// can try another way; anything that goes wrong later is reported on
+/// `shared`.
+pub fn run(
+    source: Input<'_>,
+    shared: &Arc<Shared>,
+    cmds: &Receiver<Cmd>,
+    sounds: &Arc<Sounds>,
+) -> bool {
     // COM in whatever model the thread already has (winsys.rs), undone
     // when this returns, after everything below.
     let _com = match crate::winsys::Com::multithreaded() {
@@ -96,7 +126,7 @@ pub fn run(source: &str, shared: &Arc<Shared>, cmds: &Receiver<Cmd>, sounds: &Ar
 /// A reader of `source` that turns the pictures into RGB: on the graphics
 /// card of `manager`, or on the processor.
 unsafe fn open(
-    source: &str,
+    source: Input<'_>,
     manager: Option<&IMFDXGIDeviceManager>,
 ) -> Result<IMFSourceReader, String> {
     // SAFETY: as in `run`.
@@ -117,8 +147,21 @@ unsafe fn open(
                 .SetUINT32(&MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING, 1)
                 .map_err(|e| e.to_string())?,
         }
-        MFCreateSourceReaderFromURL(&HSTRING::from(source), &attrs)
-            .map_err(|e| format!("abrindo o vídeo: {e}"))
+        match source {
+            Input::Address(source) => MFCreateSourceReaderFromURL(&HSTRING::from(source), &attrs)
+                .map_err(|e| format!("abrindo o vídeo: {e}")),
+            Input::Bytes(bytes, mime) => {
+                // A stream over a copy of the bytes, in memory only.
+                let stream = SHCreateMemStream(Some(bytes)).ok_or("sem memória para o vídeo")?;
+                let bytes = MFCreateMFByteStreamOnStream(&stream)
+                    .map_err(|e| format!("abrindo o vídeo: {e}"))?;
+                if let Ok(a) = bytes.cast::<IMFAttributes>() {
+                    let _ = a.SetString(&MF_BYTESTREAM_CONTENT_TYPE, &HSTRING::from(mime));
+                }
+                MFCreateSourceReaderFromByteStream(&bytes, &attrs)
+                    .map_err(|e| format!("abrindo o vídeo: {e}"))
+            }
+        }
     }
 }
 
@@ -798,8 +841,9 @@ mod tests {
             MFStartup(MF_VERSION, MFSTARTUP_FULL).unwrap();
             let source = path.to_string_lossy().into_owned();
             let manager = card().expect("sem placa de vídeo");
-            let on_card = first_pictures(&open(&source, Some(&manager)).unwrap(), 10);
-            let on_cpu = first_pictures(&open(&source, None).unwrap(), 10);
+            let on_card =
+                first_pictures(&open(Input::Address(&source), Some(&manager)).unwrap(), 10);
+            let on_cpu = first_pictures(&open(Input::Address(&source), None).unwrap(), 10);
             for (i, (a, b)) in on_card.iter().zip(&on_cpu).enumerate() {
                 assert_eq!(a.image.size, [854, 480], "imagem {i}");
                 assert_eq!(a.image.size, b.image.size, "imagem {i}");

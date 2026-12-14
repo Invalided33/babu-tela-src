@@ -489,6 +489,21 @@ pub struct ServerCard {
     pub icon: Option<String>,
 }
 
+/// What an invite leads to, as the server tells whoever has it
+/// (`GET /invites/{code}`): what the card of a message with it shows.
+#[derive(Clone, Debug, Default, Deserialize)]
+pub struct InviteInfo {
+    #[serde(flatten)]
+    pub server: ServerCard,
+    /// Joining it takes a request.
+    #[serde(default)]
+    pub private: bool,
+    #[serde(default)]
+    pub members: usize,
+    #[serde(default)]
+    pub online: usize,
+}
+
 /// One of my requests to join a private server, still waiting.
 #[derive(Clone, Debug, Default, Deserialize)]
 pub struct MyRequest {
@@ -652,6 +667,11 @@ pub struct ReplyRef {
     /// The message answered is a voice message this long (ms).
     #[serde(skip)]
     pub voice: Option<u32>,
+    /// The server's id of the message answered. In a conversation whose
+    /// messages disappear the quote carries nothing else: what it says
+    /// comes from that message while it is here (ui/chat.rs).
+    #[serde(skip)]
+    pub id: i64,
 }
 
 /// What became of a message's encryption.
@@ -784,6 +804,16 @@ pub struct Dm {
     /// How long its messages last (s); 0 for good.
     #[serde(default)]
     pub ttl: i64,
+    /// Who is in its call (core/calls.rs).
+    #[serde(default)]
+    pub voice: Vec<VoiceUser>,
+}
+
+impl Dm {
+    /// The other person is in the conversation's call.
+    pub fn other_in_call(&self) -> bool {
+        self.voice.iter().any(|v| v.user_id == self.user.id)
+    }
 }
 
 #[derive(Clone, Debug, Deserialize)]

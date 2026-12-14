@@ -58,8 +58,142 @@ pub struct Account {
     /// Oldest first; the last is the current one.
     pub kem: Vec<KemKey>,
     /// The keys of the day (`eph_day_keys`) still kept, for conversations
-    /// whose messages disappear (`at` is the day).
+    /// whose messages disappear, from apps before the slots of time (`at`
+    /// is the day).
     pub eph: Vec<KemKey>,
+    /// This PC's keys of slots of time still kept (`SLOT_MS`), oldest
+    /// first in each level.
+    pub slots: Vec<SlotKey>,
+    /// Where each level's chain goes on: the next slot not made yet, and
+    /// its seed.
+    slot_next: Vec<(usize, i64, [u8; 32])>,
+}
+
+/// One of this PC's keys of a slot of time (`SLOT_MS`).
+#[derive(Clone)]
+pub struct SlotKey {
+    pub level: usize,
+    pub slot: i64,
+    pub key: KemKey,
+}
+
+const DS_SLOT: &[u8] = b"babutela/e2e/v1/chave-do-prazo";
+const DS_SLOT_NEXT: &[u8] = b"babutela/e2e/v1/catraca-do-prazo";
+
+/// The slots of time the messages that disappear are keyed by, finest
+/// first: a minute, an hour, a day and a week. Each PC keeps its own key
+/// for each slot from the current one to `SLOT_AHEAD` ahead, publishes its
+/// public half (the server's e2e.rs `put_slots`), and deletes the secret
+/// one once the slot is over (and `SLOT_GRACE` more). A session is sealed,
+/// for each PC that reads it, to that PC's key of the slot its messages
+/// disappear in, at the finest level it has: once that slot is over, what
+/// was sealed for it cannot be opened again by anyone, wherever a copy of
+/// it went, the server's database and its backups included.
+pub const LEVELS: usize = 4;
+pub const SLOT_MS: [i64; LEVELS] = [60_000, 3_600_000, 86_400_000, 7 * 86_400_000];
+/// 3 hours of minutes, 3 days of hours, 100 days of days and 58 weeks:
+/// some 400 days, the longest a message lasts (a year) and a month more,
+/// for a PC that stays off for a while.
+pub const SLOT_AHEAD: [i64; LEVELS] = [180, 72, 100, 58];
+/// For clocks a little apart: a slot's key goes this long after it ends.
+pub const SLOT_GRACE: i64 = 2 * 60_000;
+
+/// The slot of `level` that time `ms` falls in, and where it starts and
+/// ends (ms).
+pub fn slot_of(level: usize, ms: i64) -> i64 {
+    ms.div_euclid(SLOT_MS[level])
+}
+
+pub fn slot_start(level: usize, slot: i64) -> i64 {
+    slot * SLOT_MS[level]
+}
+
+pub fn slot_end(level: usize, slot: i64) -> i64 {
+    (slot + 1) * SLOT_MS[level]
+}
+
+/// The ratchet of a level's slots: each slot's seed is the hash of the one
+/// before, so a PC keeps only the seed of the oldest slot still needed, and
+/// nothing goes back to an earlier slot from it.
+pub fn slot_next(level: usize, seed: &[u8; 32]) -> [u8; 32] {
+    prim::sha256(&[DS_SLOT_NEXT, &[level as u8], seed])
+}
+
+fn slot_pair(level: usize, seed: &[u8; 32]) -> Option<KemPair> {
+    prim::kem_from_seed(&prim::key32(&[], seed, &[DS_SLOT, &[level as u8]]))
+}
+
+fn slot_message(uid: i64, device: &[u8; 16], level: usize, slot: i64, kem: &[u8]) -> Vec<u8> {
+    [
+        DS_SLOT,
+        &uid.to_be_bytes(),
+        device,
+        &[level as u8],
+        &slot.to_be_bytes(),
+        kem,
+    ]
+    .concat()
+}
+
+/// A PC's key of a slot of time, as the readers of a conversation hand it
+/// out.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SlotPub {
+    pub device: [u8; 16],
+    pub level: usize,
+    pub slot: i64,
+    pub kem: Vec<u8>,
+}
+
+/// `{d, l, s, kem, sig}` as the server hands it out for one of `uid`'s PCs,
+/// checked against their identity.
+pub fn parse_slot(uid: i64, identity: &[u8; 32], v: &Value) -> Option<SlotPub> {
+    let device: [u8; 16] = prim::unb64_n(v.get("d")?.as_str()?)?;
+    let level = usize::try_from(v.get("l")?.as_u64()?)
+        .ok()
+        .filter(|l| *l < LEVELS)?;
+    let slot = v.get("s")?.as_i64()?;
+    let kem = prim::unb64(v.get("kem")?.as_str()?)?;
+    let sig = prim::unb64(v.get("sig")?.as_str()?)?;
+    let signed = slot_message(uid, &device, level, slot, &kem);
+    (kem.len() == prim::KEM_PUBLIC && prim::verify(identity, &signed, &sig)).then_some(SlotPub {
+        device,
+        level,
+        slot,
+        kem,
+    })
+}
+
+/// The seed of the oldest slot this PC keeps in one level (store.rs).
+#[derive(Clone, Serialize, Deserialize)]
+pub struct SlotSeed {
+    pub l: usize,
+    pub s: i64,
+    #[serde(with = "b64_32")]
+    pub seed: [u8; 32],
+}
+
+impl SlotSeed {
+    /// A new chain for `level`, from the slot `now` falls in.
+    pub fn new(level: usize, now: i64) -> SlotSeed {
+        SlotSeed {
+            l: level,
+            s: slot_of(level, now),
+            seed: prim::random(),
+        }
+    }
+
+    /// Moves on past the slots over by `now` (and `SLOT_GRACE`): their
+    /// seeds go. True when it moved.
+    pub fn roll(&mut self, now: i64) -> bool {
+        let mut moved = false;
+        while slot_end(self.l, self.s) + SLOT_GRACE <= now {
+            self.seed = slot_next(self.l, &self.seed);
+            self.s += 1;
+            moved = true;
+        }
+        moved
+    }
 }
 
 const DS_EPH: &[u8] = b"babutela/e2e/v1/chave-do-dia";
@@ -92,28 +226,112 @@ fn eph_message(uid: i64, day: i64, kem: &[u8]) -> Vec<u8> {
     [DS_EPH, &uid.to_be_bytes(), &day.to_be_bytes(), kem].concat()
 }
 
-/// Someone's key of a day, as the readers of a conversation whose messages
-/// disappear hand it out (`{d, kem, sig}`), checked against their identity.
-pub fn parse_eph(uid: i64, identity: &[u8; 32], v: &Value) -> Option<(i64, Vec<u8>)> {
-    let day = v.get("d")?.as_i64()?;
-    let kem = prim::unb64(v.get("kem")?.as_str()?)?;
-    let sig = prim::unb64(v.get("sig")?.as_str()?)?;
-    (kem.len() == prim::KEM_PUBLIC && prim::verify(identity, &eph_message(uid, day, &kem), &sig))
-        .then_some((day, kem))
-}
-
 impl Account {
     /// A new identity for `uid`, with its first X-Wing key.
     pub fn generate(uid: i64, now: i64) -> Account {
-        let identity = Identity::generate();
-        let mut a = Account {
-            uid,
-            identity,
-            kem: Vec::new(),
-            eph: Vec::new(),
-        };
+        let mut a = Account::new(uid, Identity::generate(), Vec::new());
         a.add_kem(now);
         a
+    }
+
+    /// `uid`'s identity and X-Wing keys, with no keys of days or slots yet.
+    pub fn new(uid: i64, identity: Identity, kem: Vec<KemKey>) -> Account {
+        Account {
+            uid,
+            identity,
+            kem,
+            eph: Vec::new(),
+            slots: Vec::new(),
+            slot_next: Vec::new(),
+        }
+    }
+
+    /// This PC's keys of slots from each chain's oldest slot (`seeds`) to
+    /// `SLOT_AHEAD` past now.
+    pub fn set_slots(&mut self, device: &[u8; 16], seeds: &[SlotSeed], now: i64) {
+        self.slots.clear();
+        self.slot_next = seeds.iter().map(|s| (s.l, s.s, s.seed)).collect();
+        self.grow_slots(device, now);
+    }
+
+    /// The slots over by `now` (and `SLOT_GRACE`) go, and the chains reach
+    /// `SLOT_AHEAD` past now again. True when any key went or came.
+    pub fn roll_slots(&mut self, device: &[u8; 16], now: i64) -> bool {
+        let before = self.slots.len();
+        self.slots
+            .retain(|k| slot_end(k.level, k.slot) + SLOT_GRACE > now);
+        let dropped = self.slots.len() != before;
+        self.grow_slots(device, now) || dropped
+    }
+
+    fn grow_slots(&mut self, device: &[u8; 16], now: i64) -> bool {
+        let mut grew = false;
+        for (level, next, seed) in &mut self.slot_next {
+            let last = slot_of(*level, now) + SLOT_AHEAD[*level];
+            while *next <= last {
+                // Slots already over when the chain caught up are skipped.
+                if slot_end(*level, *next) + SLOT_GRACE > now
+                    && let Some(KemPair { secret, public }) = slot_pair(*level, seed)
+                {
+                    let sig = self
+                        .identity
+                        .sign(&slot_message(self.uid, device, *level, *next, &public))
+                        .to_vec();
+                    self.slots.push(SlotKey {
+                        level: *level,
+                        slot: *next,
+                        key: KemKey {
+                            secret,
+                            public,
+                            at: *next,
+                            sig,
+                        },
+                    });
+                    grew = true;
+                }
+                *seed = slot_next(*level, seed);
+                *next += 1;
+            }
+        }
+        grew
+    }
+
+    /// My key of slot `slot` of `level`, if kept.
+    pub fn slot_key(&self, level: usize, slot: i64) -> Option<&KemKey> {
+        self.slots
+            .iter()
+            .find(|k| k.level == level && k.slot == slot)
+            .map(|k| &k.key)
+    }
+
+    /// The finest of my slots that time `at` falls in: its level and slot.
+    pub fn slot_for(&self, at: i64) -> Option<(usize, i64)> {
+        (0..LEVELS)
+            .map(|l| (l, slot_of(l, at)))
+            .find(|(l, s)| self.slot_key(*l, *s).is_some())
+    }
+
+    /// The level and slot of my slot key with this id.
+    pub fn slot_of_key(&self, id: &[u8; 8]) -> Option<(usize, i64)> {
+        self.slots
+            .iter()
+            .find(|k| &kid(&k.key.public) == id)
+            .map(|k| (k.level, k.slot))
+    }
+
+    /// My keys of `level` from slot `from` on, as the server hands them
+    /// out.
+    pub fn slot_bundle(&self, device: &[u8; 16], level: usize, from: i64) -> Vec<Value> {
+        self.slots
+            .iter()
+            .filter(|k| k.level == level && k.slot >= from)
+            .map(|k| {
+                json!({
+                    "d": prim::b64(device), "l": k.level, "s": k.slot,
+                    "kem": prim::b64(&k.key.public), "sig": prim::b64(&k.key.sig),
+                })
+            })
+            .collect()
     }
 
     /// The keys of the days from `day` (whose seed is `seed`) to `last`.
@@ -145,11 +363,6 @@ impl Account {
             .collect()
     }
 
-    /// My key of `day`, if kept.
-    pub fn eph_of(&self, day: i64) -> Option<&KemKey> {
-        self.eph.iter().find(|k| k.at == day)
-    }
-
     /// Whether the key with this id is one of my keys of the day.
     pub fn is_eph(&self, id: &[u8; 8]) -> bool {
         self.eph.iter().any(|k| &kid(&k.public) == id)
@@ -174,13 +387,14 @@ impl Account {
         self.kem.last().expect("uma conta sempre tem uma chave")
     }
 
-    /// The X-Wing key with this id (the account's, or a key of the day
-    /// still kept).
+    /// The X-Wing key with this id (the account's, or a key of the day or
+    /// of a slot of time still kept).
     pub fn kem_key(&self, id: &[u8; 8]) -> Option<&KemKey> {
         self.kem
             .iter()
             .rev()
             .chain(self.eph.iter())
+            .chain(self.slots.iter().map(|k| &k.key))
             .find(|k| &kid(&k.public) == id)
     }
 

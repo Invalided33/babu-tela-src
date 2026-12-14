@@ -149,26 +149,21 @@ pub fn just_a_link(text: &str) -> bool {
             })
 }
 
-/// The picture on the clipboard, written as `<dir>/<a folder of its
-/// own>/<name>` (a PNG): as the program that copied it made it when it put
-/// a PNG (transparency and all, nothing decoded), or else its bitmap, made
-/// a PNG.
-pub fn save_image(dir: &Path, name: &str) -> Result<PathBuf, String> {
-    let png = match raw_png() {
-        Some(png) => png,
+/// The picture on the clipboard as a PNG, in memory: as the program that
+/// copied it made it when it put a PNG (transparency and all, nothing
+/// decoded), or else its bitmap, made a PNG. Where it waits for its message
+/// (`place_for`, or memory alone) is Core::pasted's to say.
+pub fn image_png() -> Result<Vec<u8>, String> {
+    match raw_png() {
+        Some(png) => Ok(png),
         None => {
             let img = arboard::Clipboard::new()
                 .and_then(|mut c| c.get_image())
                 .map_err(|e| e.to_string())?;
             let size = |n: usize| u32::try_from(n).map_err(|e| e.to_string());
-            encode_png(size(img.width)?, size(img.height)?, img.bytes.into_owned())?
+            encode_png(size(img.width)?, size(img.height)?, img.bytes.into_owned())
         }
-    };
-    let folder = dir.join(unique());
-    std::fs::create_dir_all(&folder).map_err(|e| e.to_string())?;
-    let path = folder.join(name);
-    std::fs::write(&path, &png).map_err(|e| e.to_string())?;
-    Ok(path)
+    }
 }
 
 /// The "PNG" format programs register to put a PNG file on the clipboard.
@@ -255,7 +250,11 @@ fn unique() -> String {
 /// on the clipboard as a PNG and as a bitmap (arboard: the PNG first, which
 /// browsers, Office and chat apps take, then a DIBV5, from which Windows
 /// makes the older bitmaps Paint reads).
-pub fn put_image(bytes: &[u8]) -> Result<(), String> {
+/// `private` (a picture of a message that disappears) keeps it out of
+/// Windows' clipboard history and its cloud clipboard: it is on the
+/// clipboard until something else is.
+pub fn put_image(bytes: &[u8], private: bool) -> Result<(), String> {
+    use arboard::SetExtWindows;
     let (w, h) = image::ImageReader::new(Cursor::new(bytes))
         .with_guessed_format()
         .map_err(|e| e.to_string())?
@@ -268,13 +267,19 @@ pub fn put_image(bytes: &[u8]) -> Result<(), String> {
         .map_err(|e| e.to_string())?
         .into_rgba8();
     let (w, h) = rgba.dimensions();
+    let image = arboard::ImageData {
+        width: w as usize,
+        height: h as usize,
+        bytes: rgba.into_raw().into(),
+    };
     arboard::Clipboard::new()
         .and_then(|mut c| {
-            c.set_image(arboard::ImageData {
-                width: w as usize,
-                height: h as usize,
-                bytes: rgba.into_raw().into(),
-            })
+            let set = c.set();
+            if private {
+                set.exclude_from_monitoring().image(image)
+            } else {
+                set.image(image)
+            }
         })
         .map_err(|e| e.to_string())
 }

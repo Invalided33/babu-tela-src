@@ -551,8 +551,12 @@ impl State {
     }
 
     /// Cleans up once in a while, instead of the janitor the earlier
-    /// servers ran on a timer.
+    /// servers ran on a timer. What disappears goes on every request (and
+    /// on the object's alarm, set for it: `next_expiry`).
     pub fn sweep_sometimes(&mut self) {
+        if let Err(e) = self.expire_due(now()) {
+            worker::console_error!("prazos: {}", e.msg);
+        }
         // One request in about 500.
         if u16::from_le_bytes(crate::util::random_bytes::<2>()) < 131 {
             self.sweep();
@@ -586,16 +590,44 @@ impl State {
             });
         }
         // What fails here is tried again by the next sweep.
-        let _ = self.sweep_expired(t);
+        if let Err(e) = self.sweep_keys(t) {
+            worker::console_error!("chaves: {}", e.msg);
+        }
+    }
+
+    /// The keys of the apps from before the slots of time (e2e.rs
+    /// `put_slots`): a session of theirs in a conversation whose messages
+    /// disappear goes two days past its messages' time (it is used for a
+    /// day). And the public keys of slots that ended, and of the PCs that
+    /// stopped publishing them a month ago, taken for gone.
+    fn sweep_keys(&mut self, t: i64) -> ApiResult<()> {
+        self.db.run(
+            "DELETE FROM e2e_sessions WHERE channel_id IN (SELECT id FROM channels WHERE ttl > 0)
+              AND created < ? - (SELECT ttl FROM channels WHERE id = e2e_sessions.channel_id) * 1000 - 2 * 86400000",
+            params![t],
+        )?;
+        self.db
+            .run("DELETE FROM e2e_slots WHERE ends < ?", params![t])?;
+        let gone = t - crate::e2e::DEVICE_GONE;
+        self.db.run(
+            "DELETE FROM e2e_slots WHERE (user_id, device) IN
+               (SELECT user_id, device FROM e2e_devices WHERE seen < ?)",
+            params![gone],
+        )?;
+        self.db
+            .run("DELETE FROM e2e_devices WHERE seen < ?", params![gone])?;
+        Ok(())
     }
 
     /// The messages of conversations whose messages disappear, once their
-    /// time is up: gone, with their files (whose uploads the sweep above
-    /// deletes a day later, as unused ones), their reactions, and the
-    /// sealed session keys of those conversations a few days old. The
-    /// newest message of all is emptied instead, so its id is never given
-    /// again, and goes in a later sweep, once another is newer.
-    fn sweep_expired(&mut self, t: i64) -> ApiResult<()> {
+    /// time is up: gone, with their files (out of R2 after this request:
+    /// files.rs `empty_trash`), their reactions, their reports and the
+    /// marks of their sends; and the session keys sealed for slots of time
+    /// that ended (e2e.rs `put_session`), which nothing can open again, not
+    /// even a copy of this database kept from before. The newest message of
+    /// all is emptied instead, so its id is never given again, and goes
+    /// once another is newer.
+    pub fn expire_due(&mut self, t: i64) -> ApiResult<()> {
         let max = self
             .db
             .get("SELECT COALESCE(MAX(id), 0) AS n FROM messages", params![])?
@@ -603,36 +635,62 @@ impl State {
         let gone = self.db.all(
             "SELECT id, channel_id, attachments, (envelope IS NULL AND content = '') AS emptied
                FROM messages WHERE gone_at IS NOT NULL AND gone_at <= ?
-              AND (id != ? OR envelope IS NOT NULL OR content != '') LIMIT 200",
+              AND (id != ? OR envelope IS NOT NULL OR content != '') ORDER BY gone_at LIMIT 200",
             params![t, max],
         )?;
+        let mut servers = Vec::new();
         for m in &gone {
-            // Emptied by an earlier sweep (and announced then).
+            let id = m.int("id");
+            // Emptied before (and announced then).
             if m.int("emptied") == 1 {
                 self.db
-                    .run("DELETE FROM messages WHERE id = ?", params![m.int("id")])?;
+                    .run("DELETE FROM messages WHERE id = ?", params![id])?;
                 continue;
             }
             if let Ok(Value::Array(atts)) = serde_json::from_str::<Value>(m.str("attachments")) {
                 for url in atts.iter().filter_map(|a| a.get("url")?.as_str()) {
-                    if let Some(name) = url.strip_prefix("/uploads/") {
-                        self.db.run(
-                            "UPDATE uploads SET used = 0, created = ? WHERE name = ?",
-                            params![t - 24 * HOUR, name],
-                        )?;
+                    let Some(name) = url.strip_prefix("/uploads/") else {
+                        continue;
+                    };
+                    // Unused from now on, should R2 fail below: the sweep of
+                    // unused uploads takes it then.
+                    self.db.run(
+                        "UPDATE uploads SET used = 0, created = 0 WHERE name = ?",
+                        params![name],
+                    )?;
+                    if let Some(u) = self.db.get(
+                        "SELECT name, upload_id, done FROM uploads WHERE name = ?",
+                        params![name],
+                    )? {
+                        self.trash.push(Trash {
+                            name: u.str("name").to_owned(),
+                            upload: u.str("upload_id").to_owned(),
+                            done: u.int("done") == 1,
+                        });
                     }
                 }
             }
-            if m.int("id") == max {
+            // A reported one: the moderators' copy goes too.
+            if let Some(r) = self.db.get(
+                "SELECT server_id FROM reports WHERE message_id = ? LIMIT 1",
+                params![id],
+            )? {
+                servers.push(r.int("server_id"));
+            }
+            for table in ["reactions", "reports", "sent"] {
+                self.db.run(
+                    &format!("DELETE FROM {table} WHERE message_id = ?"),
+                    params![id],
+                )?;
+            }
+            if id == max {
                 self.db.run(
                     "UPDATE messages SET content = '', attachments = '[]', envelope = NULL, sticker = NULL WHERE id = ?",
                     params![max],
                 )?;
-                self.db
-                    .run("DELETE FROM reactions WHERE message_id = ?", params![max])?;
             } else {
                 self.db
-                    .run("DELETE FROM messages WHERE id = ?", params![m.int("id")])?;
+                    .run("DELETE FROM messages WHERE id = ?", params![id])?;
             }
             if let Some(c) = self.db.get(
                 "SELECT * FROM channels WHERE id = ?",
@@ -641,19 +699,38 @@ impl State {
                 self.emit_channel(
                     &c,
                     "MESSAGE_DELETE",
-                    &json!({ "id": m.int("id"), "channel_id": m.int("channel_id") }),
+                    &json!({ "id": id, "channel_id": m.int("channel_id") }),
                     0,
                 )?;
             }
         }
-        // A session lasts a day in these conversations: two days past its
-        // messages' time, nobody needs its key.
-        self.db.run(
-            "DELETE FROM e2e_sessions WHERE channel_id IN (SELECT id FROM channels WHERE ttl > 0)
-              AND created < ? - (SELECT ttl FROM channels WHERE id = e2e_sessions.channel_id) * 1000 - 2 * 86400000",
-            params![t],
-        )?;
+        servers.sort_unstable();
+        servers.dedup();
+        for sid in servers {
+            self.sync_server(sid)?;
+        }
+        self.db
+            .run("DELETE FROM e2e_seals WHERE dies <= ?", params![t])?;
         Ok(())
+    }
+
+    /// When the next message or sealed key is due to go (`expire_due`), for
+    /// the object's alarm: at least a second from now.
+    pub fn next_expiry(&self) -> Option<i64> {
+        let first = |sql: &str| {
+            self.db
+                .get(sql, params![])
+                .ok()
+                .flatten()
+                .and_then(|r| r.get("n").and_then(Value::as_i64))
+        };
+        let message = first(
+            "SELECT MIN(gone_at) AS n FROM messages WHERE gone_at IS NOT NULL
+               AND (envelope IS NOT NULL OR content != '')",
+        );
+        let seal = first("SELECT MIN(dies) AS n FROM e2e_seals");
+        let at = [message, seal].into_iter().flatten().min()?;
+        Some(at.max(now() + 1000))
     }
 
     // ------------------------------------------------------------ sessions

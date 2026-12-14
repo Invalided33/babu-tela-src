@@ -64,11 +64,10 @@ fn hm(ms: i64) -> String {
 }
 
 /// What the clock in a conversation's header says of its messages' time.
-pub fn ttl_text(ttl: i64) -> &'static str {
+pub fn ttl_text(ttl: i64) -> String {
     match ttl {
-        0 => t!("chat.ttl_off"),
-        86_400 => t!("chat.ttl_1d"),
-        _ => t!("chat.ttl_7d"),
+        0 => t!("chat.ttl_off").to_owned(),
+        ttl => tf!("chat.ttl_on", time = crate::ttl::text(ttl)),
     }
 }
 
@@ -248,7 +247,9 @@ pub fn draw(ui: &mut Ui, core: &mut Core, acts: &mut Acts) {
                 );
             }
         }
-        let right = if dm.is_none() { 44.0 } else { 0.0 } + if show_ttl { 40.0 } else { 0.0 };
+        // The buttons on the right: the members (a server's channel) or the
+        // call (a direct conversation), and the clock.
+        let right = 44.0 + if show_ttl { 40.0 } else { 0.0 };
         match &topic {
             Some(t) => {
                 let x = ui.cursor().left();
@@ -282,12 +283,23 @@ pub fn draw(ui: &mut Ui, core: &mut Core, acts: &mut Acts) {
                 if may_ttl {
                     tip.push_str(t!("chat.ttl_change"));
                 }
-                if widgets::icon_button(ui, Icon::Clock, 34.0, style, &tip).clicked() && may_ttl {
-                    acts.later(move |c| c.open_modal(Modal::Ttl { cid }));
+                let clock = widgets::icon_button(ui, Icon::Clock, 34.0, style, &tip);
+                crate::smoke::target(|| "relogio".into(), clock.rect);
+                if clock.clicked() && may_ttl {
+                    acts.later(move |c| c.open_ttl(cid));
                 }
+            }
+            // A call with the other person, unless one of us blocked the
+            // other (ui/call.rs).
+            if let Some(d) = core.current_dm()
+                && !core.blocks.contains(&d.user.id)
+            {
+                super::call::header_button(ui, core, d, acts);
             }
         });
     });
+    // The conversation's call, over its messages (ui/call.rs).
+    super::call::area(ui, core, acts);
 
     // What may be done here.
     let blocked = dm.as_ref().is_some_and(|u| core.blocks.contains(&u.id));
@@ -625,7 +637,12 @@ fn composer(
                             }
                         });
                     });
-                direct_toggle(ui, direct, acts);
+                // Where messages disappear, files go through the server,
+                // encrypted, and go with the message: one sent directly
+                // would be saved on the other PC.
+                if core.ttl_of(cid) == 0 {
+                    direct_toggle(ui, direct, acts);
+                }
             }
             // A voice message of this conversation takes the line's place
             // (the text written stays for later).
@@ -1596,13 +1613,33 @@ fn message(
                             .font(theme::bold(12.0))
                             .color(TEXT()),
                     );
-                    let quote = match (r.content.is_empty(), &r.sticker, r.voice) {
-                        (false, ..) => r.content.clone(),
+                    // In a conversation whose messages disappear the quote
+                    // says nothing itself: the message answered does, while
+                    // it is here.
+                    let bare = r.content.is_empty() && r.sticker.is_none() && r.voice.is_none();
+                    let original = core
+                        .msgs
+                        .get(&m.channel_id)
+                        .and_then(|st| st.list.iter().find(|o| bare && r.id != 0 && o.id == r.id));
+                    let (content, sticker, voice) = match original {
+                        Some(o) => (
+                            o.content.clone(),
+                            o.sticker.clone(),
+                            o.voice().map(|v| v.ms),
+                        ),
+                        None => (r.content.clone(), r.sticker.clone(), r.voice),
+                    };
+                    let timed = m.body.as_ref().is_some_and(|b| b.x.is_some());
+                    let quote = match (content.is_empty(), &sticker, voice) {
+                        (false, ..) => content,
                         (true, Some(_), _) => t!("chat.a_sticker").to_owned(),
                         (true, None, Some(ms)) => tf!(
                             "memo.quote",
                             time = crate::media::clock(f64::from(ms) / 1000.0)
                         ),
+                        (true, None, None) if original.is_none() && bare && timed => {
+                            t!("chat.quote_timed").to_owned()
+                        }
                         (true, None, None) => t!("chat.an_attachment").to_owned(),
                     };
                     widgets::ellipsis(ui, &quote, theme::tiny(), MUTED());
@@ -1685,6 +1722,12 @@ fn message(
                             }
                         }
                     }
+                }
+            }
+            // An invite in the text: a card with its server (ui/invite.rs).
+            if !editing.as_ref().is_some_and(|e| e.id == m.id) {
+                for link in crate::core::invites::links(&m.content) {
+                    super::invite::card(ui, core, link, mine, acts);
                 }
             }
             if let Some(gid) = &m.sticker {

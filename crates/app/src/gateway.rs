@@ -404,6 +404,11 @@ pub mod op {
         json!({ "op": "voice_leave" })
     }
 
+    /// "Recusar" on a call ringing in direct conversation `channel_id`.
+    pub fn voice_decline(channel_id: i64) -> Value {
+        json!({ "op": "voice_decline", "channelId": channel_id })
+    }
+
     pub fn signal(to: i64, data: Value) -> Value {
         json!({ "op": "signal", "to": to, "data": data })
     }

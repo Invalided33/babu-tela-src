@@ -18,7 +18,7 @@ use crate::util::{ApiError, ApiResult, INTERNAL, fail};
 
 /// Bumped whenever SCHEMA or the migrations below change, so a warm object
 /// only runs one query instead of the whole script.
-const SCHEMA_VERSION: &str = "16";
+const SCHEMA_VERSION: &str = "17";
 
 /// Columns that came after their table, added to it where missing (a table
 /// made by an older version), as `migrate` does: table, column, its type.
@@ -77,6 +77,16 @@ const ADDED_COLUMNS: &[(&str, &str, &str)] = &[
 // `e2e_prekeys` (12): each account's X-Wing key of the day, for the
 // conversations whose messages disappear, whose secret the apps delete a
 // few days later (forward secrecy).
+//
+// Conversations whose messages disappear (17; e2e.rs, `put_slots`): each
+// PC of an account (`device`, a random id of its own) publishes in
+// `e2e_slots` an X-Wing key for each slot of time ahead (a minute, an
+// hour, a day, a week), whose secret it deletes when the slot ends;
+// `e2e_devices` says when each one last did. A sender seals a session's
+// key in `e2e_seals` for each PC that reads it, to the key of the slot
+// its messages disappear in, and the row goes when that key does (`dies`):
+// a copy of the database kept from before (Cloudflare keeps 30 days of
+// them) opens nothing after that.
 //
 // Channels of tasks (16; tasks.rs): `task_boards` holds the id of each
 // board's key in use, how much it holds encrypted, and whether it needs a
@@ -175,6 +185,21 @@ CREATE INDEX IF NOT EXISTS e2e_log_user ON e2e_log(user_id, seq);
 CREATE TABLE IF NOT EXISTS e2e_prekeys(
   user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE, day INTEGER NOT NULL,
   prekey TEXT NOT NULL, PRIMARY KEY(user_id, day));
+CREATE TABLE IF NOT EXISTS e2e_slots(
+  user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE, device TEXT NOT NULL,
+  level INTEGER NOT NULL, slot INTEGER NOT NULL, ends INTEGER NOT NULL, prekey TEXT NOT NULL,
+  PRIMARY KEY(user_id, device, level, slot));
+CREATE INDEX IF NOT EXISTS e2e_slots_ends ON e2e_slots(ends);
+CREATE TABLE IF NOT EXISTS e2e_devices(
+  user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE, device TEXT NOT NULL,
+  seen INTEGER NOT NULL, PRIMARY KEY(user_id, device));
+CREATE TABLE IF NOT EXISTS e2e_seals(
+  sid TEXT NOT NULL, user_id INTEGER NOT NULL, device TEXT NOT NULL,
+  channel_id INTEGER NOT NULL REFERENCES channels(id) ON DELETE CASCADE,
+  sender_id INTEGER NOT NULL, created INTEGER NOT NULL, dies INTEGER NOT NULL,
+  sealed TEXT NOT NULL, PRIMARY KEY(sid, user_id, device));
+CREATE INDEX IF NOT EXISTS e2e_seals_dies ON e2e_seals(dies);
+CREATE INDEX IF NOT EXISTS e2e_seals_channel ON e2e_seals(channel_id);
 CREATE TABLE IF NOT EXISTS task_boards(
   channel_id INTEGER PRIMARY KEY REFERENCES channels(id) ON DELETE CASCADE,
   kid TEXT NOT NULL, bytes INTEGER NOT NULL DEFAULT 0, rekey INTEGER NOT NULL DEFAULT 0,
@@ -193,6 +218,12 @@ CREATE TABLE IF NOT EXISTS task_items(
   position REAL NOT NULL, rev INTEGER NOT NULL, kid TEXT NOT NULL, sealed TEXT NOT NULL,
   created INTEGER NOT NULL, created_by INTEGER NOT NULL,
   updated INTEGER NOT NULL, updated_by INTEGER NOT NULL, PRIMARY KEY(channel_id, id));
+";
+
+/// What needs the columns added above: the messages that disappear, in
+/// the order they go (state.rs `expire_due` asks for the next ones).
+const AFTER_COLUMNS: &str = "
+CREATE INDEX IF NOT EXISTS messages_gone ON messages(gone_at) WHERE gone_at IS NOT NULL;
 ";
 
 /// One result row keyed by column name, the shape the JSON API sends.
@@ -306,6 +337,7 @@ impl Db {
                     )?;
                 }
             }
+            self.exec_only(AFTER_COLUMNS, vec![])?;
             // Keys published before the public record existed go into it.
             crate::e2e::backfill_log(self)?;
             // The one deletion here, asked for: the messages the server

@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use super::keys::{Account, KemKey, Pin, b64_32};
+use super::keys::{Account, KemKey, Pin, SlotSeed, b64_32};
 use super::msg::{InSession, OutSession};
 use super::prim::Identity;
 
@@ -67,21 +67,58 @@ pub struct Saved {
     /// sealed for the account.
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     pub boards: HashMap<String, Vec<super::tasks::BoardKey>>,
+    /// This PC's own id among the account's (16 random bytes, base64), and
+    /// its chains of keys of slots of time (keys.rs `SLOT_MS`): the seed
+    /// of the oldest slot still kept in each level. Neither goes to a new
+    /// PC, which makes its own: what was sealed for one PC opens on that PC
+    /// alone.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub device: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub slots: Vec<SlotSeed>,
 }
 
 impl Saved {
     pub fn account(&self) -> Account {
-        let mut a = Account {
-            uid: self.uid,
-            identity: Identity::from_seed(self.identity),
-            kem: self.kem.clone(),
-            eph: Vec::new(),
-        };
+        let mut a = Account::new(
+            self.uid,
+            Identity::from_seed(self.identity),
+            self.kem.clone(),
+        );
+        let now = chrono::Utc::now().timestamp_millis();
         if let Some(seed) = self.eph_seed {
-            let today = super::keys::day_of(chrono::Utc::now().timestamp_millis());
-            a.set_eph(seed, self.eph_day, today + 1);
+            a.set_eph(seed, self.eph_day, super::keys::day_of(now) + 1);
+        }
+        if let Some(device) = self.device_id() {
+            a.set_slots(&device, &self.slots, now);
         }
         a
+    }
+
+    /// This PC's id, once it has one (`roll_slots`).
+    pub fn device_id(&self) -> Option<[u8; 16]> {
+        super::prim::unb64_n(&self.device)
+    }
+
+    /// This PC's id and chains of slots, made the first time; and each
+    /// chain moved on past the slots over by `now`, their seeds dropped.
+    /// True when anything changed.
+    pub fn roll_slots(&mut self, now: i64) -> bool {
+        let mut changed = false;
+        if self.device_id().is_none() {
+            self.device = super::prim::b64(&super::prim::random::<16>());
+            changed = true;
+        }
+        for level in 0..super::keys::LEVELS {
+            match self.slots.iter_mut().find(|s| s.l == level) {
+                Some(seed) => changed |= seed.roll(now),
+                None => {
+                    self.slots.push(SlotSeed::new(level, now));
+                    changed = true;
+                }
+            }
+        }
+        changed
     }
 
     /// Moves the ratchet of the keys of the day on to the oldest day still

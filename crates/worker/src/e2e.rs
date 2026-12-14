@@ -350,16 +350,28 @@ pub fn reader_ids(st: &State, c: &crate::db::Row) -> ApiResult<Vec<i64>> {
     Ok(out)
 }
 
-/// GET /api/channels/{cid}/e2e/readers: each reader with their public keys
-/// (null for one whose app has none yet), and, in a conversation whose
-/// messages disappear, their key of the day (`eph`, see `put_prekeys`).
+/// GET /api/channels/{cid}/e2e/readers?at=: each reader with their public
+/// keys (null for one whose app has none yet), and, in a conversation whose
+/// messages disappear, their key of the day (`eph`, for the apps from
+/// before the slots of time) and, for each of their PCs, its key of the
+/// slot of time `at` falls in, the finest it published (`slots`, see
+/// `put_slots`): `at` is when the messages to be sealed disappear.
 pub fn readers(st: &mut State, q: &mut Req) -> ApiResult {
     let a = st.access(q.uid, q.param("cid")?)?;
     let ttl = a.c.int("ttl") > 0;
-    let today = now() / DAY_MS;
+    let t = now();
+    let today = t / DAY_MS;
+    let at = match q.query("at") {
+        "" => None,
+        // (Clocks a little apart: a sender's may be some minutes behind.)
+        s => Some(param_int(s)?).filter(|at| *at >= t - 10 * SLOT_MS[0] && *at <= t + SLOTS_REACH),
+    };
     let mut out = Vec::new();
     for uid in reader_ids(st, &a.c)? {
         let mut r = json!({ "id": uid, "keys": bundle_of(st, uid)? });
+        if ttl && let Some(at) = at {
+            r["slots"] = json!(slot_keys_at(st, uid, at)?);
+        }
         if ttl {
             // Today's, or the newest before it; tomorrow's (published ahead,
             // for clocks a little apart) only when there is none: the
@@ -379,10 +391,158 @@ pub fn readers(st: &mut State, q: &mut Req) -> ApiResult {
     Ok(json!({ "readers": out }))
 }
 
+/// Each PC of `uid` (heard from in the last `DEVICE_GONE`) with its key of
+/// the slot `at` falls in, at the finest level it has one.
+fn slot_keys_at(st: &State, uid: i64, at: i64) -> ApiResult<Vec<Value>> {
+    let slot = |l: usize| at.div_euclid(SLOT_MS[l]);
+    let rows = st.db.all(
+        "SELECT s.device, s.level, s.prekey FROM e2e_slots s
+           JOIN e2e_devices d ON d.user_id = s.user_id AND d.device = s.device
+          WHERE s.user_id = ? AND d.seen >= ?
+            AND ((s.level = 0 AND s.slot = ?) OR (s.level = 1 AND s.slot = ?)
+              OR (s.level = 2 AND s.slot = ?) OR (s.level = 3 AND s.slot = ?))
+          ORDER BY s.device, s.level",
+        params![uid, now() - DEVICE_GONE, slot(0), slot(1), slot(2), slot(3)],
+    )?;
+    let mut out = Vec::new();
+    let mut last = String::new();
+    for r in rows {
+        if r.str("device") == last {
+            continue;
+        }
+        last = r.str("device").to_owned();
+        if let Ok(v) = serde_json::from_str::<Value>(r.str("prekey")) {
+            out.push(v);
+        }
+    }
+    Ok(out)
+}
+
 const DAY_MS: i64 = 86_400_000;
 /// How many days back a key of the day is still handed out (the longest a
-/// message lasts, 7 days; the apps keep the secret one day more).
+/// message lasted, 7 days, before the slots of time; the apps keep the
+/// secret one day more).
 pub const PREKEY_DAYS: i64 = 7;
+
+/// The slots of time the messages that disappear are keyed by (the apps'
+/// e2e/keys.rs `SLOT_MS`): a minute, an hour, a day and a week; and how
+/// many of each a PC publishes ahead: 3 hours, 3 days, 100 days, 58 weeks.
+pub const SLOT_MS: [i64; 4] = [60_000, 3_600_000, DAY_MS, 7 * DAY_MS];
+pub const SLOT_AHEAD: [i64; 4] = [180, 72, 100, 58];
+/// How far ahead any slot key reaches (the weeks'), and a little more.
+const SLOTS_REACH: i64 = (SLOT_AHEAD[3] + 2) * SLOT_MS[3];
+/// A PC not heard from for this long is taken for gone: its keys go, and
+/// nobody seals for it any more.
+pub const DEVICE_GONE: i64 = 30 * DAY_MS;
+/// Slot keys taken at once, and sealed copies of a session.
+const MAX_SLOTS: usize = 64;
+const MAX_SEALS: usize = 500;
+
+/// A PC's id, as its app made it (16 random bytes, base64).
+fn device_of(q: &Req) -> ApiResult<String> {
+    let d = match str(q.get("device")) {
+        d if !d.is_empty() => d,
+        _ => q.query("device").to_owned(),
+    };
+    if !is_b64(&d, 16) {
+        return fail(400, "Aparelho inválido");
+    }
+    Ok(d)
+}
+
+/// The newest slot of each level this PC published (null for none).
+fn slots_held(st: &State, uid: i64, device: &str) -> ApiResult<Vec<Value>> {
+    let mut have = Vec::new();
+    for l in 0..SLOT_MS.len() {
+        have.push(
+            st.db
+                .get(
+                    "SELECT MAX(slot) AS n FROM e2e_slots WHERE user_id = ? AND device = ? AND level = ?",
+                    params![uid, device, l as i64],
+                )?
+                .map_or(Value::Null, |r| r.val("n")),
+        );
+    }
+    Ok(have)
+}
+
+/// PUT /api/e2e/slots {device, slots: [{l, s, kem, sig}]}: this PC's X-Wing
+/// keys of slots of time ahead (level `l`, slot `s`), each signed by the
+/// account's identity over the PC, the level, the slot and the key (the
+/// apps check it). A sender seals for each PC the key of the slot its
+/// messages disappear in, and the PC deletes the secret half once that
+/// slot is over: what was sealed for it opens no more, anywhere.
+pub fn put_slots(st: &mut State, q: &mut Req) -> ApiResult {
+    st.limit(&format!("e2e-slots:{}", q.uid), 300, 86_400_000)?;
+    let device = device_of(q)?;
+    let Some(Value::Array(list)) = q.get("slots").cloned() else {
+        return fail(400, "Chaves inválidas");
+    };
+    if list.len() > MAX_SLOTS {
+        return fail(400, "Chaves demais de uma vez");
+    }
+    let t = now();
+    for p in &list {
+        let l = p.get("l").and_then(Value::as_u64).unwrap_or(u64::MAX) as usize;
+        let s = p.get("s").and_then(Value::as_i64).unwrap_or(i64::MIN);
+        let (kem, sig) = (str(p.get("kem")), str(p.get("sig")));
+        // Clocks a little apart: a quarter of an hour of minutes either way.
+        let slack = if l == 0 { 15 } else { 2 };
+        let ok = l < SLOT_MS.len()
+            && s >= t.div_euclid(SLOT_MS[l]) - slack
+            && s <= t.div_euclid(SLOT_MS[l]) + SLOT_AHEAD[l] + slack
+            && is_b64(&kem, 1216)
+            && is_b64(&sig, 64);
+        if !ok {
+            return fail(400, "Chave de prazo inválida");
+        }
+        let prekey = json!({ "d": device, "l": l, "s": s, "kem": kem, "sig": sig });
+        st.db.run(
+            "INSERT INTO e2e_slots(user_id, device, level, slot, ends, prekey) VALUES(?, ?, ?, ?, ?, ?)
+             ON CONFLICT(user_id, device, level, slot) DO UPDATE SET prekey = excluded.prekey",
+            params![
+                q.uid,
+                device,
+                l as i64,
+                s,
+                (s + 1) * SLOT_MS[l],
+                prekey.to_string()
+            ],
+        )?;
+    }
+    st.db.run(
+        "INSERT INTO e2e_devices(user_id, device, seen) VALUES(?, ?, ?)
+         ON CONFLICT(user_id, device) DO UPDATE SET seen = excluded.seen",
+        params![q.uid, device, t],
+    )?;
+    st.db.run(
+        "DELETE FROM e2e_slots WHERE user_id = ? AND device = ? AND ends < ?",
+        params![q.uid, device, t],
+    )?;
+    Ok(json!({ "have": slots_held(st, q.uid, &device)? }))
+}
+
+/// GET /api/e2e/slots?device=: the newest slot of each level this PC has
+/// published (null for none), for it to publish what follows.
+pub fn get_slots(st: &mut State, q: &mut Req) -> ApiResult {
+    let device = device_of(q)?;
+    Ok(json!({ "have": slots_held(st, q.uid, &device)? }))
+}
+
+/// DELETE /api/e2e/slots?device=: this PC signs out. Its keys of slots go,
+/// and nobody seals anything for it again.
+pub fn delete_slots(st: &mut State, q: &mut Req) -> ApiResult {
+    let device = device_of(q)?;
+    st.db.run(
+        "DELETE FROM e2e_slots WHERE user_id = ? AND device = ?",
+        params![q.uid, device],
+    )?;
+    st.db.run(
+        "DELETE FROM e2e_devices WHERE user_id = ? AND device = ?",
+        params![q.uid, device],
+    )?;
+    Ok(json!({}))
+}
 
 /// PUT /api/e2e/prekeys {prekeys: [{d, kem, sig}]}: my X-Wing keys of these
 /// days, each signed by my identity (the apps check it). The old ones go.
@@ -417,9 +577,13 @@ pub fn put_prekeys(st: &mut State, q: &mut Req) -> ApiResult {
     Ok(json!({}))
 }
 
-/// POST /api/channels/{cid}/e2e/sessions {sid, keys: {uid: sealed}}: a new
-/// session of mine, its key sealed for each reader. Only readers' copies
-/// are kept, and a session id belongs to whoever made it first.
+/// POST /api/channels/{cid}/e2e/sessions {sid, keys: {uid: sealed},
+/// seals: [{u, d, k, x}]}: a new session of mine, its key sealed for each
+/// reader's account (`keys`), or, in a conversation whose messages
+/// disappear, for each reader's PC to its key of a slot of time (`seals`:
+/// user, PC, sealed key, and when that slot's key goes, which the copy
+/// goes with). Only readers' copies are kept, and a session id belongs to
+/// whoever made it first.
 pub fn put_session(st: &mut State, q: &mut Req) -> ApiResult {
     let a = st.access(q.uid, q.param("cid")?)?;
     st.limit(&format!("e2e-session:{}", q.uid), 120, 3_600_000)?;
@@ -427,18 +591,54 @@ pub fn put_session(st: &mut State, q: &mut Req) -> ApiResult {
     if !is_b64(&sid, 16) {
         return fail(400, "Sessão inválida");
     }
-    if let Some(r) = st.db.get(
-        "SELECT sender_id, channel_id FROM e2e_sessions WHERE sid = ? LIMIT 1",
-        params![sid],
-    )? && (r.int("sender_id") != q.uid || r.int("channel_id") != a.c.int("id"))
+    let owner = |table: &str| {
+        st.db.get(
+            &format!("SELECT sender_id, channel_id FROM {table} WHERE sid = ? LIMIT 1"),
+            params![sid],
+        )
+    };
+    for r in [owner("e2e_sessions")?, owner("e2e_seals")?]
+        .into_iter()
+        .flatten()
     {
-        return fail(409, "Essa sessão é de outra pessoa");
+        if r.int("sender_id") != q.uid || r.int("channel_id") != a.c.int("id") {
+            return fail(409, "Essa sessão é de outra pessoa");
+        }
     }
     let readers: std::collections::HashSet<i64> = reader_ids(st, &a.c)?.into_iter().collect();
-    let Some(Value::Object(keys)) = q.get("keys").cloned() else {
-        return fail(400, "Sessão inválida");
+    let keys = match q.get("keys").cloned() {
+        Some(Value::Object(keys)) => keys,
+        None | Some(Value::Null) => Map::new(),
+        Some(_) => return fail(400, "Sessão inválida"),
     };
+    let seals = match q.get("seals").cloned() {
+        Some(Value::Array(list)) if list.len() <= MAX_SEALS => list,
+        None | Some(Value::Null) => Vec::new(),
+        Some(_) => return fail(400, "Sessão inválida"),
+    };
+    if keys.is_empty() && seals.is_empty() {
+        return fail(400, "Sessão inválida");
+    }
     let created = now();
+    for s in &seals {
+        let uid = s.get("u").and_then(Value::as_i64).unwrap_or(0);
+        let device = str(s.get("d"));
+        let sealed = str(s.get("k"));
+        let dies = s.get("x").and_then(Value::as_i64).unwrap_or(0);
+        if !readers.contains(&uid)
+            || !is_b64(&device, 16)
+            || !is_b64_text(&sealed, MAX_SEALED)
+            || dies <= created
+            || dies > created + SLOTS_REACH
+        {
+            continue;
+        }
+        st.db.run(
+            "INSERT OR REPLACE INTO e2e_seals(sid, user_id, device, channel_id, sender_id, created, dies, sealed)
+             VALUES(?, ?, ?, ?, ?, ?, ?, ?)",
+            params![sid, uid, device, a.c.int("id"), q.uid, created, dies, sealed],
+        )?;
+    }
     for (uid, sealed) in keys {
         let Ok(uid) = param_int(&uid) else {
             continue;
@@ -456,8 +656,9 @@ pub fn put_session(st: &mut State, q: &mut Req) -> ApiResult {
     Ok(json!({}))
 }
 
-/// GET /api/e2e/sessions?ids=a,b: the keys of these sessions sealed for me,
-/// in conversations I still read.
+/// GET /api/e2e/sessions?ids=a,b&device=: the keys of these sessions sealed
+/// for me (for my account, or for this PC of mine, while its slot's key
+/// lasts), in conversations I still read.
 pub fn get_sessions(st: &mut State, q: &mut Req) -> ApiResult {
     let wanted: Vec<String> = q
         .query("ids")
@@ -468,14 +669,21 @@ pub fn get_sessions(st: &mut State, q: &mut Req) -> ApiResult {
     if wanted.len() > MAX_IDS {
         return fail(400, "Ids demais de uma vez");
     }
+    let device = q.query("device").to_owned();
     let mut out = Vec::new();
     let mut allowed = std::collections::HashMap::new();
     for sid in wanted {
-        let Some(r) = st.db.get(
+        let mut found = st.db.get(
             "SELECT * FROM e2e_sessions WHERE sid = ? AND user_id = ?",
             params![sid, q.uid],
-        )?
-        else {
+        )?;
+        if found.is_none() && is_b64(&device, 16) {
+            found = st.db.get(
+                "SELECT * FROM e2e_seals WHERE sid = ? AND user_id = ? AND device = ? AND dies > ?",
+                params![sid, q.uid, device, now()],
+            )?;
+        }
+        let Some(r) = found else {
             continue;
         };
         let cid = r.int("channel_id");

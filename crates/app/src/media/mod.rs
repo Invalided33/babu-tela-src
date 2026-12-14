@@ -364,7 +364,15 @@ pub struct Media {
     players: HashMap<String, Player>,
     /// Counts the times play was pressed, to know which player is oldest.
     uses: u64,
+    /// The files of messages that disappear (core/sealing.rs): never
+    /// written to disk decrypted, not even a video too big for memory.
+    off_disk: std::collections::HashSet<String>,
 }
+
+/// A message's video is decrypted into memory and played from there, up to
+/// this size; a bigger one goes through a file in %TEMP% (`temp_path`),
+/// unless it is in a conversation whose messages disappear.
+const IN_MEMORY_MAX: u64 = 512 * 1024 * 1024;
 
 impl Media {
     pub fn new(
@@ -380,7 +388,21 @@ impl Media {
             ctx,
             players: HashMap::new(),
             uses: 0,
+            off_disk: std::collections::HashSet::new(),
         }
+    }
+
+    /// `url` belongs to a message that disappears: it never goes to disk
+    /// decrypted. Called as the message opens.
+    pub fn keep_off_disk(&mut self, url: &str) {
+        self.off_disk.insert(url.to_owned());
+    }
+
+    /// `url`'s message is gone: its player closes (its picture and sound go
+    /// from memory).
+    pub fn forget(&mut self, url: &str) {
+        self.players.remove(url);
+        self.off_disk.remove(url);
     }
 
     pub fn get(&mut self, url: &str) -> Option<&mut Player> {
@@ -432,6 +454,13 @@ impl Media {
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_default();
         self.start(key, &name, Kind::Audio, Source::Local(path.to_path_buf()));
+    }
+
+    /// Plays a sound the app holds in memory alone (a voice message heard
+    /// before it goes, recorded where messages disappear), as the player
+    /// named `key`.
+    pub fn play_bytes(&mut self, key: &str, name: &str, bytes: Arc<Vec<u8>>) {
+        self.start(key, name, Kind::Audio, Source::Memory(bytes));
     }
 
     /// Closes the player named `key` (its file is let go), if it is open.
@@ -495,6 +524,7 @@ impl Media {
             .map(|(_, e)| e.to_ascii_lowercase())
             .filter(|e| e.len() <= 5 && e.bytes().all(|b| b.is_ascii_alphanumeric()))
             .unwrap_or_default();
+        let off_disk = matches!(&source, Source::Remote(url) if self.off_disk.iter().any(|u| url.ends_with(u.as_str())));
         let job = Job {
             kind,
             ext: ext.clone(),
@@ -503,6 +533,7 @@ impl Media {
             sounds: self.sounds.clone(),
             shared: shared.clone(),
             cmds: rx,
+            off_disk,
         };
         let spawned = std::thread::Builder::new()
             .name(format!("midia-{ext}"))
@@ -529,6 +560,8 @@ enum Source {
     Local(PathBuf),
     /// The server's copy, read in pieces as it plays.
     Remote(String),
+    /// What the app holds in memory alone (`play_bytes`).
+    Memory(Arc<Vec<u8>>),
     /// A `file:///` address outside the test mode.
     Refused,
 }
@@ -542,6 +575,8 @@ struct Job {
     sounds: Arc<Sounds>,
     shared: Arc<Shared>,
     cmds: Receiver<Cmd>,
+    /// A message that disappears: nothing of it decrypted on disk.
+    off_disk: bool,
 }
 
 /// The player's thread: opens the file and plays it until told to stop.
@@ -556,6 +591,7 @@ fn decode(source: Source, job: Job) {
         sounds,
         shared,
         cmds,
+        off_disk,
     } = job;
     match (kind, source) {
         (_, Source::Refused) => shared.fail("endereço local recusado".into()),
@@ -567,27 +603,62 @@ fn decode(source: Source, job: Job) {
             Ok(file) => audio::run(Box::new(file), &ext, &shared, &cmds, &sounds),
             Err(e) => shared.fail(format!("baixando: {e}")),
         },
+        (Kind::Audio, Source::Memory(bytes)) => {
+            let file = std::io::Cursor::new(bytes.as_ref().clone());
+            audio::run(Box::new(file), &ext, &shared, &cmds, &sounds);
+        }
+        (_, Source::Memory(bytes)) => {
+            if !mf::run(
+                mf::Input::Bytes(&bytes, mf::mime_of(&ext)),
+                &shared,
+                &cmds,
+                &sounds,
+            ) {
+                shared.fail("o Windows não abriu este vídeo".into());
+            }
+        }
         (_, Source::Local(path)) => {
             let path = path.to_string_lossy().replace('/', "\\");
-            if !mf::run(&path, &shared, &cmds, &sounds) {
+            if !mf::run(mf::Input::Address(&path), &shared, &cmds, &sounds) {
                 shared.fail("o Windows não abriu este vídeo".into());
             }
         }
         (_, Source::Remote(url)) => {
-            // A message's video is encrypted (e2e/file.rs): Media
-            // Foundation cannot read it from the server, so it comes down
-            // first, decrypted on the way.
-            if crate::e2e::key_for(&url).is_none() && mf::run(&url, &shared, &cmds, &sounds) {
+            let key = crate::e2e::key_for(&url);
+            if key.is_none() && mf::run(mf::Input::Address(&url), &shared, &cmds, &sounds) {
                 return;
             }
-            // Media Foundation could not read the address itself (a proxy
-            // in the way, say): the file comes down whole first, to disk.
+            // A message's video is encrypted (e2e/file.rs): Media
+            // Foundation cannot read it from the server, so it comes down
+            // first, decrypted into memory, and plays from there.
+            if let Some(key) = key.filter(|k| k.len <= IN_MEMORY_MAX) {
+                let bytes = match rt.block_on(api.fetch_plain(&url, &key)) {
+                    Ok(bytes) => bytes,
+                    Err(e) => return shared.fail(format!("baixando: {e}")),
+                };
+                let input = mf::Input::Bytes(&bytes, mf::mime_of(&ext));
+                if !mf::run(input, &shared, &cmds, &sounds) {
+                    shared.fail("o Windows não abriu este vídeo".into());
+                }
+                return;
+            }
+            if off_disk {
+                return shared.fail(crate::t!("media.too_big_private").into());
+            }
+            // Too big for memory, or Media Foundation could not read the
+            // address itself (a proxy in the way, say): the file comes down
+            // whole first, to disk.
             let path = temp_path(&ext);
             if let Err(e) = rt.block_on(api.save_to(&url, &path, None)) {
                 let _ = std::fs::remove_file(&path);
                 return shared.fail(format!("baixando: {e}"));
             }
-            if !mf::run(&path.to_string_lossy(), &shared, &cmds, &sounds) {
+            if !mf::run(
+                mf::Input::Address(&path.to_string_lossy()),
+                &shared,
+                &cmds,
+                &sounds,
+            ) {
                 shared.fail("o Windows não abriu este vídeo".into());
             }
             let _ = std::fs::remove_file(&path);

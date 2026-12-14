@@ -315,13 +315,14 @@ impl State {
                 "SELECT * FROM reports WHERE server_id = ? ORDER BY id DESC LIMIT 50",
                 params![sid],
             )? {
-                let m = self
-                    .db
-                    .get(
-                        "SELECT * FROM messages WHERE id = ?",
-                        params![r.int("message_id")],
-                    )?
-                    .unwrap_or_default();
+                // One whose time is up is gone, the report with it.
+                let Some(m) = self.db.get(
+                    "SELECT * FROM messages WHERE id = ? AND (gone_at IS NULL OR gone_at > ?)",
+                    params![r.int("message_id"), crate::util::now()],
+                )?
+                else {
+                    continue;
+                };
                 let channel = self
                     .db
                     .get(
@@ -435,7 +436,23 @@ impl State {
             .db
             .get("SELECT ttl FROM channels WHERE id = ?", params![cid])?
             .map_or(0, |r| r.int("ttl"));
-        Ok(json!({ "id": cid, "type": "dm", "user": self.with_status(other.as_ref()), "ttl": ttl }))
+        Ok(json!({
+            "id": cid, "type": "dm", "user": self.with_status(other.as_ref()), "ttl": ttl,
+            "voice": self.voice_users(cid),
+        }))
+    }
+
+    /// The other person of direct conversation `cid` (0 when `cid` is none
+    /// of `uid`'s).
+    pub fn dm_peer(&self, cid: i64, uid: i64) -> ApiResult<i64> {
+        Ok(self
+            .db
+            .get(
+                "SELECT user_id FROM dm_members WHERE channel_id = ? AND user_id != ?
+                  AND EXISTS (SELECT 1 FROM dm_members WHERE channel_id = ? AND user_id = ?)",
+                params![cid, uid, cid, uid],
+            )?
+            .map_or(0, |r| r.int("user_id")))
     }
 
     pub fn friend_list(&self, uid: i64) -> ApiResult<Vec<Value>> {
@@ -757,10 +774,12 @@ impl State {
             .collect())
     }
 
+    /// A message someone may reach, not gone (its time up).
     pub fn message_for(&self, uid: i64, mid: i64) -> ApiResult<MessageAccess> {
-        let Some(m) = self
-            .db
-            .get("SELECT * FROM messages WHERE id = ?", params![mid])?
+        let Some(m) = self.db.get(
+            "SELECT * FROM messages WHERE id = ? AND (gone_at IS NULL OR gone_at > ?)",
+            params![mid, crate::util::now()],
+        )?
         else {
             return fail(404, "Mensagem não encontrada");
         };

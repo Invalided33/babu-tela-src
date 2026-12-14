@@ -155,6 +155,17 @@ pub struct OutSession {
     /// How long the conversation's messages last (s), when they disappear.
     #[serde(default)]
     pub ttl: i64,
+    /// In a conversation whose messages disappear, the times its messages
+    /// may disappear at (ms, both ends in): every slot of time it was
+    /// sealed for covers them (keys.rs `SLOT_MS`). 0 for one from before
+    /// the slots.
+    #[serde(default)]
+    pub lo: i64,
+    #[serde(default)]
+    pub hi: i64,
+    /// When its key goes from this PC (ms; 0: as `ttl` says).
+    #[serde(default)]
+    pub dies: i64,
 }
 
 /// A session someone (maybe me, on another PC) sends with.
@@ -168,10 +179,15 @@ pub struct InSession {
     /// disappear, it goes a while after.
     #[serde(default)]
     pub at: i64,
-    /// Sealed for a key of the day (a conversation whose messages
-    /// disappear): dropped once nothing it carried can still be shown.
+    /// Sealed for a key of the day or of a slot of time (a conversation
+    /// whose messages disappear): dropped once nothing it carried can still
+    /// be shown.
     #[serde(default)]
     pub eph: bool,
+    /// When this PC drops it (ms): when the key of the slot of time it was
+    /// sealed for goes. 0 for one sealed otherwise.
+    #[serde(default)]
+    pub dies: i64,
 }
 
 /// A session lasts at most this long, and this many messages; in a
@@ -190,15 +206,21 @@ impl OutSession {
             sent: 0,
             readers,
             ttl: 0,
+            lo: 0,
+            hi: 0,
+            dies: 0,
         }
     }
 
     /// Whether this session can still go to exactly these readers, in a
-    /// conversation whose messages last `ttl` seconds (0: for good).
-    pub fn fits(&self, readers: &[(i64, String)], now: i64, ttl: i64) -> bool {
+    /// conversation whose messages last `ttl` seconds (0: for good), with
+    /// a message that disappears at `x` (ms) there.
+    pub fn fits(&self, readers: &[(i64, String)], now: i64, ttl: i64, x: Option<i64>) -> bool {
         let days = if ttl > 0 { 1 } else { SESSION_DAYS };
+        let covers = ttl == 0 || x.is_some_and(|x| self.hi > 0 && self.lo <= x && x <= self.hi);
         self.readers == readers
             && self.ttl == ttl
+            && covers
             && self.sent < SESSION_MESSAGES
             && now - self.at < days * 86_400_000
     }

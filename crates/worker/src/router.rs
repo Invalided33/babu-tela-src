@@ -153,6 +153,12 @@ async fn call(
     }
     let trash = std::mem::take(&mut hub.st.borrow_mut().trash);
     files::empty_trash(hub, trash).await;
+    // A message that disappears may have come: the object wakes up for the
+    // next one due, quiet as the server may be by then.
+    let next = hub.st.borrow().next_expiry();
+    if let Some(at) = next {
+        hub.wake_at(at).await;
+    }
     match out {
         Ok(v) => json(200, &v),
         Err(e) => json_error(e.status, &e.msg),

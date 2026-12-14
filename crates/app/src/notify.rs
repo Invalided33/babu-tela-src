@@ -236,11 +236,13 @@ fn register(id: &Identity) -> Result<(), String> {
 
 /// Shows a notification. Clicking it hands `launch` back: to `on_click`
 /// while the toast is on screen, and through the activator (see `start`)
-/// after that.
+/// after that. One for a message (`message`: its id and its
+/// conversation's) is marked with them, for `remove`.
 pub fn show(
     title: &str,
     body: &str,
     launch: &str,
+    message: Option<(i64, i64)>,
     on_click: impl Fn(String) + Send + 'static,
 ) -> Result<(), String> {
     let id = identity()?;
@@ -248,6 +250,14 @@ pub fn show(
     let title: String = title.chars().take(80).collect();
     let body: String = body.chars().take(240).collect();
     let toast = toast(&toast_xml(&title, &body, launch)).map_err(|e| e.to_string())?;
+    if let Some((mid, cid)) = message {
+        toast
+            .SetTag(&HSTRING::from(mid.to_string()))
+            .map_err(|e| e.to_string())?;
+        toast
+            .SetGroup(&HSTRING::from(cid.to_string()))
+            .map_err(|e| e.to_string())?;
+    }
     let handler = TypedEventHandler::<ToastNotification, IInspectable>::new(move |_, args| {
         let launch = args
             .as_ref()
@@ -262,6 +272,24 @@ pub fn show(
     ToastNotificationManager::CreateToastNotifierWithId(&HSTRING::from(&id.aumid))
         .and_then(|n| n.Show(&toast))
         .map_err(|e| e.to_string())
+}
+
+/// The notification of message `mid` of conversation `cid` leaves the
+/// notification center (the message was deleted, or its time came). Any
+/// thread: the process keeps COM up for them (`serve`).
+pub fn remove(mid: i64, cid: i64) {
+    let Ok(id) = identity() else {
+        return;
+    };
+    let removed = ToastNotificationManager::History().and_then(|h| {
+        h.RemoveGroupedTagWithId(
+            &HSTRING::from(mid.to_string()),
+            &HSTRING::from(cid.to_string()),
+            &HSTRING::from(&id.aumid),
+        )
+    });
+    // None there is the usual case: nothing to say.
+    let _ = removed;
 }
 
 fn toast(xml: &str) -> windows_core::Result<ToastNotification> {

@@ -136,6 +136,8 @@ pub struct Smoke {
     input: VecDeque<Vec<egui::Event>>,
     /// The targets the steps asked for that were not on the screen.
     misses: Vec<String>,
+    /// The invite link `guardar-convite` kept, for "{convite}" in a message.
+    invite: Option<String>,
 }
 
 /// Messages sent one after another, each saying when it left.
@@ -191,6 +193,7 @@ impl Smoke {
             burst: None,
             input: VecDeque::new(),
             misses: Vec::new(),
+            invite: None,
         })
     }
 
@@ -496,6 +499,13 @@ impl Smoke {
                 .is_some();
             return self.hold_while(secs, 30, !there);
         }
+        // wait-alvo:<seconds>:<target>: the target is on the screen (an
+        // invite's card once its server came, `convite:<server>`).
+        if let Some(rest) = step.strip_prefix("wait-alvo:") {
+            let (secs, name) = rest.split_once(':').unwrap_or(("30", rest));
+            let there = target_rect(name).is_some();
+            return self.hold_while(secs, 30, !there);
+        }
         let Some(secs) = step.strip_prefix("wait-sent:") else {
             return false;
         };
@@ -519,6 +529,15 @@ impl Smoke {
         music["level"] = json!(level);
         music["from"] = json!(from);
         music
+    }
+
+    /// `text` with "{convite}" turned into the invite link kept by
+    /// `guardar-convite`.
+    fn with_invite(&self, text: &str) -> String {
+        match &self.invite {
+            Some(link) => text.replace("{convite}", link),
+            None => text.to_owned(),
+        }
     }
 
     /// Holds the run while `waiting`, for at most `secs` seconds (`default`
@@ -980,18 +999,26 @@ impl Smoke {
                     None => self.misses.push(step.to_owned()),
                 }
             }
+            // type:<text> and send:<text>: "{convite}" in the text is the
+            // invite link `guardar-convite` kept.
             ("type", text) => {
                 if let Some(cid) = core.view.channel() {
-                    *core.draft(cid) = text.to_owned();
+                    *core.draft(cid) = self.with_invite(text);
                 }
             }
             ("send", text) => {
                 if let Some(cid) = core.view.channel() {
-                    *core.draft(cid) = text.to_owned();
+                    *core.draft(cid) = self.with_invite(text);
                     core.send_message();
                 }
                 return Duration::from_secs(2);
             }
+            // guardar-convite: keeps the link the invite's window shows
+            // (`open:invite`), code and secret, for `send`.
+            ("guardar-convite", _) => match &core.modal {
+                Some(Modal::Invite { code }) => self.invite = Some(code.clone()),
+                _ => self.misses.push(step.to_owned()),
+            },
             // attach:<path>;<path>... puts files of this PC on the next
             // message, like the clip button.
             ("attach", paths) => {
@@ -1002,6 +1029,46 @@ impl Smoke {
                         .map(PathBuf::from)
                         .collect(),
                 );
+            }
+            // colar:<path>: the picture at <path> as if pasted (Ctrl+V), so
+            // a test leaves the clipboard alone.
+            ("colar", path) => match std::fs::read(path) {
+                Ok(png) => {
+                    let name = std::path::Path::new(path)
+                        .file_name()
+                        .map_or_else(|| "colado.png".into(), |n| n.to_string_lossy().into_owned());
+                    core.pasted(name, png);
+                }
+                Err(_) => self.misses.push(step.to_owned()),
+            },
+            // gravar:<ms> records a voice message for that long (the
+            // microphone of this PC), enviar-gravacao sends it.
+            ("gravar", ms) => {
+                core.start_memo();
+                return Duration::from_millis(ms.parse().unwrap_or(2000));
+            }
+            ("enviar-gravacao", _) => {
+                core.send_memo();
+                return Duration::from_secs(3);
+            }
+            // tempo-proprio:<amount>:<unit> fills the time of one's own in the
+            // window of the clock (`click:relogio`): unit 0 minutes, 1
+            // hours, 2 days, 3 weeks, 4 months, 5 years (ttl.rs).
+            ("tempo-proprio", what) => {
+                let (amount, unit) = what.split_once(':').unwrap_or((what, "0"));
+                if let Some(crate::core::Modal::Ttl {
+                    amount: a,
+                    unit: u,
+                    error,
+                    ..
+                }) = &mut core.modal
+                {
+                    *a = amount.to_owned();
+                    *u = unit.parse().unwrap_or(0);
+                    *error = false;
+                } else {
+                    self.misses.push(step.to_owned());
+                }
             }
             // remover-anexo:<i>: the X on the i-th file waiting to go.
             ("remover-anexo", i) => core.remove_file(i.parse().unwrap_or(0)),
@@ -1018,7 +1085,8 @@ impl Smoke {
             (
                 "wait-sent" | "burst" | "until" | "wait-anims" | "wait-emoji" | "wait-direto-msg"
                 | "wait-direto-pct" | "wait-direto" | "wait-servido" | "wait-salvo" | "wait-musica"
-                | "wait-colado" | "wait-copiado" | "wait-slides" | "wait-quadro" | "wait-tarefa",
+                | "wait-colado" | "wait-copiado" | "wait-slides" | "wait-quadro" | "wait-tarefa"
+                | "wait-alvo",
                 _,
             ) => {}
             // direto:on|off: the composer's "Enviar direto", for the files
@@ -1682,7 +1750,7 @@ impl Smoke {
             // note:<label> keeps how the call is now, for a report of a
             // call whose people leave before the end.
             ("note", label) => {
-                let people = core.voice_location().map(|(s, c)| s.in_voice(c.id).len());
+                let people = core.voice.channel_id().map(|c| core.call_users(c).len());
                 let music = self.music_report(core);
                 self.notes.insert(
                     label.to_owned(),
@@ -1729,6 +1797,19 @@ impl Smoke {
                         crate::ui::tasks::report(core, cid)
                     });
                     note["modalKind"] = json!(core.modal.as_ref().map(modal_name));
+                    note["calls"] = core.calls.report();
+                    note["central"] = self
+                        .center
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .clone()
+                        .unwrap_or_default();
+                    note["messages"] = json!(
+                        core.view
+                            .channel()
+                            .and_then(|c| core.msgs.get(&c))
+                            .map(|st| st.list.len())
+                    );
                 }
             }
             // Closes the floating menu or picker that is open.
@@ -1858,12 +1939,14 @@ impl Smoke {
                 return Duration::from_secs(4);
             }
             // join-code:<invite> enters with it (or asks to, for a private
-            // server), as the "+" of the rail does.
+            // server), as the "+" of the rail does: a code, or a link
+            // whose secret signs the entry.
             ("join-code", code) => {
-                let code = crate::net::escape(code.trim());
+                let (code, secret) = crate::e2e::members::parse_link(code);
+                let code = crate::net::escape(&code);
                 core.call(
                     Req::post(format!("/invites/{code}/join")),
-                    Then::Arrive,
+                    Then::Join { secret, card: None },
                     ErrTo::Form(FormId::JoinServer),
                 );
                 // Short: the toast that says how it went lasts 4 s.
@@ -2155,9 +2238,10 @@ impl Smoke {
             "clicked": self.clicked.lock().unwrap_or_else(PoisonError::into_inner).clone(),
             "toastHistory": self.toast_history.lock().unwrap_or_else(PoisonError::into_inner).clone(),
             "videoFrom": core
-                .voice_location()
-                .map(|(s, c)| s.in_voice(c.id).iter().filter(|v| core.voice.frame(v.user_id).is_some()).map(|v| v.user_id).collect::<Vec<_>>()),
-            "voicePeople": core.voice_location().map(|(s, c)| s.in_voice(c.id).len()),
+                .voice
+                .channel_id()
+                .map(|c| core.call_users(c).iter().filter(|v| core.voice.frame(v.user_id).is_some()).map(|v| v.user_id).collect::<Vec<_>>()),
+            "voicePeople": core.voice.channel_id().map(|c| core.call_users(c).len()),
             "toasts": core.toasts.iter().map(|t| t.text.clone()).collect::<Vec<_>>(),
             "errors": core.errors.values().cloned().collect::<Vec<_>>(),
             "modal": core.modal.is_some(),
@@ -2178,6 +2262,8 @@ impl Smoke {
         report["fullscreen"] = json!(core.ctx.input(|i| i.viewport().fullscreen));
         report["unwatched"] = json!(core.voice.unwatched());
         report["watchingOwn"] = json!(core.voice.watching_own());
+        report["calls"] = core.calls.report();
+        report["device"] = json!(core.e2e.device_b64());
         report["draft"] = json!(core.view.channel().and_then(|c| core.drafts.get(&c)));
         report["pasting"] = json!(core.pasting);
         report["copying"] = json!(core.copying);
@@ -2256,6 +2342,9 @@ impl Smoke {
                 .map(|r| r.server.name.clone())
                 .collect::<Vec<_>>()
         );
+        // The invites the messages showed cards for, as their cards have
+        // them (core/invites.rs).
+        report["invites"] = core.invites.report();
         report["server"] = json!(core.current_server().map(|s| json!({
             "name": s.name,
             "private": s.private,

@@ -159,7 +159,8 @@ impl DurableObject for Hub {
                 WebSocketIncomingMessage::Binary(bytes) => gateway::message(&mut st, &ws, &bytes),
             }
         };
-        // Someone joined a call: the alarm watches it for apps gone silent
+        // Someone joined a call: the alarm watches it for apps gone silent;
+        // or a message that disappears went: the alarm takes it out on time
         // (the state is let go first: the wait below must not hold it).
         if let Some(at) = wake {
             self.wake_at(at).await;
@@ -183,14 +184,27 @@ impl DurableObject for Hub {
         Ok(())
     }
 
-    /// Places held in calls whose time ran out, and apps in calls gone
-    /// silent (gateway::alarm).
+    /// Places held in calls whose time ran out, apps in calls gone silent
+    /// (gateway::alarm), and the messages and keys whose time came
+    /// (State::expire_due), with their files.
     async fn alarm(&self) -> Result<Response> {
         let next = match self.st.try_borrow_mut() {
-            Ok(mut st) => gateway::alarm(&mut st),
+            Ok(mut st) => {
+                let voice = gateway::alarm(&mut st);
+                if let Err(e) = st.expire_due(util::now()) {
+                    console_error!("prazos: {}", e.msg);
+                }
+                [voice, st.next_expiry()].into_iter().flatten().min()
+            }
             // Busy with something else right now: again in a moment.
             Err(_) => Some(util::now() + 1000),
         };
+        let trash = self
+            .st
+            .try_borrow_mut()
+            .map(|mut st| std::mem::take(&mut st.trash))
+            .unwrap_or_default();
+        files::empty_trash(self, trash).await;
         if let Some(at) = next {
             self.wake_at(at).await;
         }
@@ -209,9 +223,10 @@ impl Hub {
         }
     }
 
-    /// Has the object woken up at `at` (ms since 1970) for the places held
-    /// in calls, unless it already will be by then. One alarm serves them
-    /// all: each run sets it again for the next one (gateway::alarm).
+    /// Has the object woken up at `at` (ms since 1970), unless it already
+    /// will be by then: for the places held in calls, and for the messages
+    /// and keys that disappear. One alarm serves them all: each run sets it
+    /// again for the next one (`alarm`).
     async fn wake_at(&self, at: i64) {
         // Taken out of the cell first: the waits below must not hold it.
         let Some(storage) = self.st.try_borrow().ok().map(|st| st.do_state().storage()) else {

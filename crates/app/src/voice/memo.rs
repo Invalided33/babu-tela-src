@@ -67,9 +67,11 @@ pub enum Ended {
     Failed(String),
 }
 
-/// A recording, written.
+/// A recording, written (or kept in memory alone: `bytes`).
 pub struct Recorded {
     pub path: PathBuf,
+    /// Where messages disappear: the file, never written to disk.
+    pub bytes: Option<std::sync::Arc<Vec<u8>>>,
     pub ms: u32,
     /// Its loudness every 100 ms or so (0 to 255), MAX_POINTS at most.
     pub wave: Vec<u8>,
@@ -123,11 +125,12 @@ pub struct Recorder {
 impl Recorder {
     /// Opens the microphone (the one chosen in the settings, or Windows'
     /// default) and records through `noise` until `stop`, when the file
-    /// is written at `path`, or `cancel`. `done` hears how it ended, from
-    /// the recording's thread.
+    /// is written at `path` (or, `in_memory`, kept in memory alone), or
+    /// `cancel`. `done` hears how it ended, from the recording's thread.
     pub fn start(
         noise: Noise,
         path: PathBuf,
+        in_memory: bool,
         done: impl FnOnce(Ended) + Send + 'static,
     ) -> Result<Recorder, String> {
         let (to, from) = mpsc::channel();
@@ -135,7 +138,7 @@ impl Recorder {
         let (own, shown) = (to.clone(), live.clone());
         std::thread::Builder::new()
             .name("voz-gravacao".into())
-            .spawn(move || done(record(noise, &path, &own, &from, &shown)))
+            .spawn(move || done(record(noise, &path, in_memory, &own, &from, &shown)))
             .map_err(|e| e.to_string())?;
         Ok(Recorder { to, live })
     }
@@ -155,7 +158,14 @@ impl Drop for Recorder {
 }
 
 /// The recording's thread: from the microphone opening to the file.
-fn record(noise: Noise, path: &Path, to: &Sender<In>, from: &Receiver<In>, live: &Live) -> Ended {
+fn record(
+    noise: Noise,
+    path: &Path,
+    in_memory: bool,
+    to: &Sender<In>,
+    from: &Receiver<In>,
+    live: &Live,
+) -> Ended {
     let host = cpal::default_host();
     let mut opened = None;
     for device in crate::devices::inputs(&host) {
@@ -224,6 +234,17 @@ fn record(noise: Noise, path: &Path, to: &Sender<In>, from: &Receiver<In>, live:
         Ok(done) => done,
         Err(e) => return Ended::Failed(tf!("memo.failed", e = e)),
     };
+    crate::logln!("voz: mensagem de voz de {} ms, {} bytes", ms, bytes.len());
+    if in_memory {
+        return Ended::Recorded(Recorded {
+            path: path.to_path_buf(),
+            bytes: Some(Arc::new(bytes)),
+            ms,
+            wave,
+            full,
+            lost,
+        });
+    }
     let written = path
         .parent()
         .map_or(Ok(()), std::fs::create_dir_all)
@@ -231,9 +252,9 @@ fn record(noise: Noise, path: &Path, to: &Sender<In>, from: &Receiver<In>, live:
     if let Err(e) = written {
         return Ended::Failed(tf!("memo.failed", e = e));
     }
-    crate::logln!("voz: mensagem de voz de {} ms, {} bytes", ms, bytes.len());
     Ended::Recorded(Recorded {
         path: path.to_path_buf(),
+        bytes: None,
         ms,
         wave,
         full,

@@ -91,10 +91,19 @@ const PART_TRIES: u32 = 5;
 /// one part at a time, 13.8 with four, 16.3 with six and 15.7 with eight.
 const PARTS_AT_ONCE: usize = 6;
 
+/// Where a file being sent is read from: a file on disk, or memory (a
+/// picture pasted or a voice message recorded where messages disappear,
+/// never written to disk).
+#[derive(Clone)]
+enum Origin {
+    Path(Arc<std::path::PathBuf>),
+    Bytes(Arc<Vec<u8>>),
+}
+
 /// Where one part of a file is.
 #[derive(Clone)]
 struct Part {
-    path: Arc<std::path::PathBuf>,
+    origin: Origin,
     offset: u64,
     len: u64,
     /// Encrypted on its way (e2e/file.rs): `offset` and `len` are then in
@@ -102,17 +111,23 @@ struct Part {
     key: Option<Arc<crate::e2e::FileKey>>,
 }
 
-/// The encrypted bytes `start..start + len` of the file at `path`, read and
+/// The encrypted bytes `start..start + len` of the file, read and
 /// encrypted on a thread of their own.
 async fn sealed_piece(
-    path: Arc<std::path::PathBuf>,
+    origin: Origin,
     key: Arc<crate::e2e::FileKey>,
     start: u64,
     len: u64,
 ) -> std::io::Result<Vec<u8>> {
-    tokio::task::spawn_blocking(move || {
-        let mut file = std::fs::File::open(&*path)?;
-        crate::e2e::sealed_range(&key, &mut file, start, len)
+    tokio::task::spawn_blocking(move || match origin {
+        Origin::Path(path) => {
+            let mut file = std::fs::File::open(&*path)?;
+            crate::e2e::sealed_range(&key, &mut file, start, len)
+        }
+        Origin::Bytes(bytes) => {
+            let mut file = std::io::Cursor::new(bytes.as_slice());
+            crate::e2e::sealed_range(&key, &mut file, start, len)
+        }
     })
     .await
     .map_err(std::io::Error::other)?
@@ -162,8 +177,8 @@ fn part_body(part: Part, progress: Arc<Progress>, mine: Arc<AtomicU64>) -> reqwe
                 }
                 let n = PIECE.min(part.len - done);
                 if let Some(key) = &part.key {
-                    let buf =
-                        sealed_piece(part.path.clone(), key.clone(), part.offset + done, n).await?;
+                    let buf = sealed_piece(part.origin.clone(), key.clone(), part.offset + done, n)
+                        .await?;
                     if buf.len() as u64 != n {
                         return Err(std::io::Error::other("o arquivo mudou durante o envio"));
                     }
@@ -171,10 +186,20 @@ fn part_body(part: Part, progress: Arc<Progress>, mine: Arc<AtomicU64>) -> reqwe
                     mine.fetch_add(n, Ordering::Relaxed);
                     return Ok(Some((Bytes::from(buf), (file, done + n))));
                 }
+                let path = match &part.origin {
+                    Origin::Path(path) => path.clone(),
+                    Origin::Bytes(bytes) => {
+                        let at = (part.offset + done) as usize;
+                        let piece = bytes.get(at..at + n as usize).unwrap_or_default().to_vec();
+                        progress.sent.fetch_add(n, Ordering::Relaxed);
+                        mine.fetch_add(n, Ordering::Relaxed);
+                        return Ok(Some((Bytes::from(piece), (file, done + n))));
+                    }
+                };
                 let mut file = match file {
                     Some(f) => f,
                     None => {
-                        let mut f = tokio::fs::File::open(&*part.path).await?;
+                        let mut f = tokio::fs::File::open(&*path).await?;
                         f.seek(std::io::SeekFrom::Start(part.offset)).await?;
                         f
                     }
@@ -478,7 +503,21 @@ impl Api {
 
     /// Ends a session on the server. Takes the token instead of reading the
     /// current one, because the interface forgets it straight away.
-    pub async fn logout(&self, token: &str) {
+    /// Signs the session out; with `device` (this PC's id, e2e/store.rs),
+    /// this PC's keys of slots of time leave the server first, and nobody
+    /// seals anything for it again.
+    pub async fn logout(&self, token: &str, device: Option<String>) {
+        if let Some(d) = device {
+            let _ = self
+                .tagged(
+                    self.client
+                        .delete(format!("{}/api/e2e/slots?device={d}", self.base)),
+                )
+                .header(reqwest::header::CONTENT_TYPE, "application/json")
+                .bearer_auth(token)
+                .send()
+                .await;
+        }
         let _ = self
             .tagged(self.client.post(format!("{}/api/logout", self.base)))
             .header(reqwest::header::CONTENT_TYPE, "application/json")
@@ -499,6 +538,27 @@ impl Api {
     /// server, so it leaves nothing behind.
     pub async fn upload(&self, path: &Path, progress: &Arc<Progress>) -> ApiResult<Attachment> {
         self.upload_with(path, progress, None).await
+    }
+
+    /// `upload_sealed` of a file in memory alone (`name` is what it is
+    /// called): a picture pasted or a voice message recorded where messages
+    /// disappear.
+    pub async fn upload_sealed_bytes(
+        &self,
+        name: &str,
+        bytes: Arc<Vec<u8>>,
+        progress: &Arc<Progress>,
+    ) -> ApiResult<(Attachment, crate::e2e::FileKey)> {
+        let size = bytes.len() as u64;
+        let key = crate::e2e::FileKey::new(size);
+        let origin = Origin::Bytes(bytes);
+        let mut a = self
+            .upload_from(origin, name, key.sealed_len(), progress, Some(key.clone()))
+            .await?;
+        a.kind = kind_of_name(name);
+        a.name = name.to_owned();
+        a.size = i64::try_from(size).unwrap_or(i64::MAX);
+        Ok((a, key))
     }
 
     /// Sends one file of a message, encrypted here as it goes up
@@ -543,16 +603,29 @@ impl Api {
         let file = tokio::fs::File::open(path).await.map_err(unreadable)?;
         let mut size = file.metadata().await.map_err(unreadable)?.len();
         drop(file);
+        if let Some(k) = &key {
+            size = k.sealed_len();
+        }
+        let origin = Origin::Path(Arc::new(path.to_path_buf()));
+        self.upload_from(origin, &real, size, progress, key).await
+    }
+
+    /// The upload itself, from disk or memory: `size` is what goes up (the
+    /// encrypted length, with `key`).
+    async fn upload_from(
+        &self,
+        origin: Origin,
+        real: &str,
+        size: u64,
+        progress: &Arc<Progress>,
+        key: Option<crate::e2e::FileKey>,
+    ) -> ApiResult<Attachment> {
         // Encrypted, the server sees neither the name nor the kind.
         let name = match &key {
-            Some(k) => {
-                size = k.sealed_len();
-                "arquivo.bin".to_owned()
-            }
-            None => real.clone(),
+            Some(_) => "arquivo.bin".to_owned(),
+            None => real.to_owned(),
         };
         let key = key.map(Arc::new);
-        let shared_path = Arc::new(path.to_path_buf());
         let started: Started = self
             .call_as(&Req::post("/uploads").with(json!({ "name": name, "size": size })))
             .await?;
@@ -571,7 +644,7 @@ impl Api {
                     }
                     let offset = (next - 1) * started.part_size;
                     let part = Part {
-                        path: shared_path.clone(),
+                        origin: origin.clone(),
                         offset,
                         len: started.part_size.min(size.saturating_sub(offset)),
                         key: key.clone(),
@@ -771,6 +844,48 @@ impl Api {
         file.flush().await.map_err(|e| e.to_string())
     }
 
+    /// A message's whole file, decrypted in memory as it arrives, block by
+    /// block (e2e/file.rs): for a video, which Media Foundation then reads
+    /// from memory, so nothing of it is ever on disk decrypted.
+    pub async fn fetch_plain(
+        &self,
+        url: &str,
+        key: &crate::e2e::FileKey,
+    ) -> Result<Vec<u8>, String> {
+        let res = self
+            .tagged(self.slow.get(self.absolute(url)))
+            .timeout(Duration::from_secs(12 * 3600))
+            .send()
+            .await
+            .map_err(|e| e.to_string())?;
+        if !res.status().is_success() {
+            return Err(format!("resposta {}", res.status().as_u16()));
+        }
+        let tampered = || "o arquivo veio alterado ou incompleto".to_owned();
+        let mut out = Vec::with_capacity(usize::try_from(key.len).unwrap_or(0));
+        let (mut buf, mut block) = (Vec::new(), 0u64);
+        let mut body = res.bytes_stream();
+        while let Some(piece) = body.next().await {
+            buf.extend_from_slice(&piece.map_err(|e| e.to_string())?);
+            while block < key.blocks() {
+                let n =
+                    (key.block_len(block) + crate::e2e::SEALED_BLOCK - crate::e2e::BLOCK) as usize;
+                if buf.len() < n {
+                    break;
+                }
+                let plain = key.open_block(block, &buf[..n]).ok_or_else(tampered)?;
+                let keep = plain.len().min((key.len - out.len() as u64) as usize);
+                out.extend_from_slice(&plain[..keep]);
+                buf.drain(..n);
+                block += 1;
+            }
+        }
+        if block != key.blocks() || !buf.is_empty() || out.len() as u64 != key.len {
+            return Err(tampered());
+        }
+        Ok(out)
+    }
+
     /// Bytes `start..=end` of a hosted file and the file's whole size, for
     /// players that read as they go. A message's file is read in whole
     /// blocks and decrypted (e2e/file.rs): the sizes are its own.
@@ -963,7 +1078,7 @@ mod tests {
         let path = std::env::temp_dir().join(format!("parte-{}.bin", std::process::id()));
         std::fs::write(&path, vec![7u8; 400_000]).unwrap();
         let part = Part {
-            path: Arc::new(path.clone()),
+            origin: Origin::Path(Arc::new(path.clone())),
             offset: 100_000,
             len: 300_000,
             key: None,
@@ -994,7 +1109,7 @@ mod tests {
         let progress = Progress::new(10);
         progress.cancel.store(true, Ordering::Relaxed);
         let part = Part {
-            path: Arc::new("nao-existe.bin".into()),
+            origin: Origin::Path(Arc::new("nao-existe.bin".into())),
             offset: 0,
             len: 10,
             key: None,

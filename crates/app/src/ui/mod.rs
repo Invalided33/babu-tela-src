@@ -7,10 +7,12 @@
 //! through a frame.
 
 pub mod auth;
+mod call;
 pub mod chat;
 mod direct;
 pub mod friends;
 mod ink;
+mod invite;
 pub mod members;
 mod memo;
 pub mod modals;
@@ -77,6 +79,9 @@ pub fn draw(ui: &mut Ui, core: &mut Core) {
         music::overlay(&ctx, core, &mut acts);
     }
     modals::pop(&ctx, core, &mut acts);
+    if core.phase == Phase::Ready {
+        call::incoming(&ctx, core, &mut acts);
+    }
     toasts(&ctx, core);
     resize_edges(&ctx);
     keys(&ctx, core, &mut acts);
@@ -182,8 +187,21 @@ fn app(ui: &mut Ui, core: &mut Core, acts: &mut Acts) {
                 } else {
                     chat::draw(ui, core, acts);
                 }
-            } else if core.current_dm().is_some() {
-                chat::draw(ui, core, acts);
+            } else if let Some(dm) = core.current_dm() {
+                // In fullscreen, a conversation's call alone; with the call
+                // over, the conversation comes back.
+                let call = (fullscreen
+                    && (core.voice.channel_id() == Some(dm.id) || !dm.voice.is_empty()))
+                .then(|| stage::Call::of_dm(dm));
+                match call {
+                    Some(call) => stage::view(ui, core, acts, &call),
+                    None => {
+                        if fullscreen {
+                            stage::set_fullscreen(ui.ctx(), false);
+                        }
+                        chat::draw(ui, core, acts);
+                    }
+                }
             } else {
                 empty(
                     ui,

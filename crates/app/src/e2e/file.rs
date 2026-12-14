@@ -161,6 +161,18 @@ pub fn forget_all() {
         .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
 }
 
+/// The file at `url`'s message is gone (deleted, or its time came): its
+/// key goes from memory, and nothing here decrypts it again.
+pub fn forget(url: &str) {
+    if let Some(keys) = KEYS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .as_mut()
+    {
+        keys.remove(name_of(url));
+    }
+}
+
 /// The file `bytes` (as downloaded from `url`) decrypted, or as they are
 /// when they are not encrypted.
 pub fn open_downloaded(url: &str, bytes: Vec<u8>) -> Result<Vec<u8>, String> {
@@ -176,13 +188,13 @@ pub fn open_downloaded(url: &str, bytes: Vec<u8>) -> Result<Vec<u8>, String> {
 /// upload part: the blocks that cover them are encrypted from the file and
 /// cut to the range. The same block always encrypts the same way (its
 /// nonce is its number), so a block split across two parts joins up.
-pub fn sealed_range(
+pub fn sealed_range<R: std::io::Read + std::io::Seek>(
     key: &FileKey,
-    file: &mut std::fs::File,
+    file: &mut R,
     start: u64,
     len: u64,
 ) -> std::io::Result<Vec<u8>> {
-    use std::io::{Read, Seek, SeekFrom};
+    use std::io::SeekFrom;
     let end = (start + len).min(key.sealed_len());
     let mut out = Vec::with_capacity(len as usize);
     let mut i = start / SEALED_BLOCK;

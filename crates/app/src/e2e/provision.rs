@@ -81,17 +81,16 @@ impl Request {
     /// The keys an old PC of `uid` sealed for this request.
     pub fn open(&self, uid: i64, sealed_b64: &str) -> Option<Saved> {
         let sealed = prim::unb64(sealed_b64)?;
-        let me = Account {
+        let me = Account::new(
             uid,
-            identity: Identity::from_seed([0; 32]),
-            kem: vec![KemKey {
+            Identity::from_seed([0; 32]),
+            vec![KemKey {
                 secret: self.secret,
                 public: self.public.clone(),
                 at: 0,
                 sig: Vec::new(),
             }],
-            eph: Vec::new(),
-        };
+        );
         let plain = seal::open_from(&me, uid, DS_PROVISION, &sealed)?;
         let saved: Saved = serde_json::from_slice(&plain).ok()?;
         (saved.v == 1 && saved.uid == uid).then_some(saved)

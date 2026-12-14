@@ -40,6 +40,11 @@ pub enum Cue {
     StreamStart,
     StreamStop,
     Message,
+    /// Someone calls me in a direct conversation (again every few seconds
+    /// while it rings: core/calls.rs).
+    Ring,
+    /// My call in a direct conversation waits for the other to answer.
+    Calling,
     /// No sound at all, for calls that end without the user noticing.
     None,
 }
@@ -89,7 +94,7 @@ const D6: f32 = 1174.66;
 
 impl Cue {
     /// Every cue that has a sound, in the order the settings list them.
-    pub const ALL: [Cue; 10] = [
+    pub const ALL: [Cue; 12] = [
         Cue::Join,
         Cue::Leave,
         Cue::Disconnect,
@@ -100,6 +105,8 @@ impl Cue {
         Cue::StreamStart,
         Cue::StreamStop,
         Cue::Message,
+        Cue::Ring,
+        Cue::Calling,
     ];
 
     /// The name saved in prefs.json (the keys the old page used).
@@ -115,6 +122,8 @@ impl Cue {
             Cue::StreamStart => "stream_start",
             Cue::StreamStop => "stream_stop",
             Cue::Message => "message",
+            Cue::Ring => "ring",
+            Cue::Calling => "calling",
             Cue::None => "",
         }
     }
@@ -132,6 +141,8 @@ impl Cue {
             Cue::StreamStart => t!("sound.stream_start"),
             Cue::StreamStop => t!("sound.stream_stop"),
             Cue::Message => t!("sound.message"),
+            Cue::Ring => t!("sound.ring"),
+            Cue::Calling => t!("sound.calling"),
             Cue::None => "",
         }
     }
@@ -235,6 +246,26 @@ impl Cue {
                 0.03,
                 0.8,
             ),
+            // Two quick trills, as a phone's bell: hard to miss.
+            Cue::Ring => s(
+                &[
+                    n!(D6, 0.0, 1.0),
+                    n!(A5, 0.09, 1.0),
+                    n!(D6, 0.18, 1.0),
+                    n!(A5, 0.27, 1.0),
+                    n!(D6, 0.6, 1.0),
+                    n!(A5, 0.69, 1.0),
+                    n!(D6, 0.78, 1.0),
+                    n!(A5, 0.87, 1.0),
+                ],
+                0.09,
+                0.9,
+                0.02,
+                0.7,
+            ),
+            // A soft chord that rings out: the line calling, as the caller
+            // hears it.
+            Cue::Calling => s(&[n!(A4, 0.0, 1.0), n!(CS5, 0.0, 1.0)], 0.3, 0.55, 0.03, 0.3),
             Cue::None => None,
         }
     }
@@ -600,14 +631,14 @@ mod tests {
             off: Mutex::new(HashSet::new()),
             rendered: Mutex::new(HashMap::new()),
         });
-        assert_eq!(s.enabled_count(), 10);
+        assert_eq!(s.enabled_count(), Cue::ALL.len());
         s.set_enabled(Cue::Join, false);
         s.set_enabled(Cue::Message, false);
         assert!(!s.enabled(Cue::Join));
         assert_eq!(s.off_list(), ["join", "message"]);
         s.set_enabled(Cue::Join, true);
         assert_eq!(s.off_list(), ["message"]);
-        assert_eq!(s.enabled_count(), 9);
+        assert_eq!(s.enabled_count(), Cue::ALL.len() - 1);
         // No device here: playing is a no-op, not a crash.
         s.play_always(Cue::Join);
     }

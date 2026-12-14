@@ -46,7 +46,9 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use serde_json::{Value, json};
 
-pub use file::{BLOCK, FileKey, SEALED_BLOCK, key_for, open_downloaded, sealed_range};
+pub use file::{
+    BLOCK, FileKey, SEALED_BLOCK, forget as forget_file, key_for, open_downloaded, sealed_range,
+};
 use keys::{Account, Bundle, Pin, Trust};
 use msg::{Body, InSession, OutSession, Refused};
 use store::Saved;
@@ -129,9 +131,15 @@ pub enum Opened {
 
 /// What to send a message with: my session, or a new one and its key
 /// sealed for each reader (to go to the server first).
+/// One PC a session is sealed for, to its key of a slot of time: its id,
+/// and when its copy goes (ms).
+type OnePc = ([u8; 16], i64);
+
 enum Plan {
     Keep(OutSession),
-    New(OutSession, serde_json::Map<String, Value>),
+    /// A new session, its key sealed for each reader's account (by id), and
+    /// for each reader's PC to its key of a slot of time (`{u, d, k, x}`).
+    New(OutSession, serde_json::Map<String, Value>, Vec<Value>),
 }
 
 /// Who may get a conversation's key, as the app knows it: the readers the
@@ -200,7 +208,20 @@ struct Inner {
     ahead: Vec<(i64, record::Head)>,
     /// What the person must hear of, until they dismiss it.
     alert: Option<Alert>,
+    /// The newest slot of time of each level this PC's keys are published
+    /// for on the server (`tick`), once asked; and the day the keys of the
+    /// day last went up.
+    slots_held: Option<[Option<i64>; keys::LEVELS]>,
+    day_sent: Option<i64>,
 }
+
+/// A level's keys of slots go up again once fewer than these are left
+/// ahead on the server (of `SLOT_AHEAD`): every half hour of minutes, every
+/// half day of hours, and so on.
+const SLOT_REFILL: [i64; keys::LEVELS] = [150, 60, 90, 54];
+
+/// Keys of slots sent in one request (the server takes 64).
+const SLOT_BATCH: usize = 48;
 
 fn now_ms() -> i64 {
     chrono::Utc::now().timestamp_millis()
@@ -273,10 +294,15 @@ impl E2e {
     }
 
     fn install(&self, inner: &mut Inner, mut saved: Saved) {
-        // The keys of the day move on (or start), and the old ones go.
+        // The keys of the day and of the slots of time move on (or start),
+        // and the old ones go, before anything else.
         if saved.roll_eph(keys::day_of(now_ms())) {
             inner.dirty = true;
         }
+        if saved.roll_slots(now_ms()) {
+            inner.dirty = true;
+        }
+        inner.slots_held = None;
         let account = saved.account();
         // The keys this PC has are mine, whatever the record says.
         let leaf = prim::b64(&own_leaf(&account));
@@ -429,43 +455,131 @@ impl E2e {
 
     // ------------------------------------------------------------ messages that disappear
 
-    /// A new day (and the start): the keys of the day move on, the ones
-    /// older than `EPH_KEEP_DAYS` are dropped, and so are the sessions of
-    /// conversations whose messages disappear once nothing they carried
-    /// can still be shown; then today's and tomorrow's keys are published.
-    /// Whatever was sealed for what went cannot be opened again, not even
-    /// with this PC and the server's database together.
-    pub async fn day(&self) -> Result<(), String> {
-        let today = keys::day_of(now_ms());
-        let prekeys = {
-            let mut inner = self.lock();
+    /// This PC's id among the account's, once it has its keys.
+    pub fn device(&self) -> Option<[u8; 16]> {
+        self.lock().saved.as_ref()?.device_id()
+    }
+
+    /// The same, as the server takes it (base64).
+    pub fn device_b64(&self) -> Option<String> {
+        self.device().map(|d| prim::b64(&d))
+    }
+
+    /// Every minute (and at the start): the keys of the day and of the
+    /// slots of time move on, those over are dropped from memory and from
+    /// disk, and so are the sessions sealed for them, once nothing they
+    /// carried can still be shown; then this PC's keys go up as they are
+    /// needed (the keys of the day once a day, for apps from before the
+    /// slots). Whatever was sealed for what went cannot be opened again,
+    /// not even with this PC and a copy of the server's database together.
+    pub async fn tick(&self) -> Result<(), String> {
+        let now = now_ms();
+        let today = keys::day_of(now);
+        let (day_keys, device) = {
+            let mut guard = self.lock();
+            let inner = &mut *guard;
             let Some(saved) = inner.saved.as_mut() else {
                 return Ok(());
             };
-            let mut changed = saved.roll_eph(today);
-            let now = now_ms();
-            // A session there is sent with for a day, and its messages last
-            // their time after that: mine, the time it was made for; one
-            // of someone else's, the longest there is (7 days), as this PC
-            // cannot tell which it was.
+            let new_day = saved.roll_eph(today);
+            let mut changed = new_day;
+            changed |= saved.roll_slots(now);
+            // Sealed for a slot of time: it goes with that slot's key. From
+            // before the slots: a session there is sent with for a day, and
+            // its messages last their time after that: mine, the time it
+            // was made for; one of someone else's, the longest there was (7
+            // days), as this PC cannot tell which it was.
             let gone = |at: i64, ttl: i64| now > at + 2 * 86_400_000 + ttl * 1000;
             let before = (saved.inb.len(), saved.out.len());
-            saved.inb.retain(|_, s| !(s.eph && gone(s.at, 7 * 86_400)));
-            saved.out.retain(|s| !(s.ttl > 0 && gone(s.at, s.ttl)));
+            saved.inb.retain(|_, s| match s.dies {
+                0 => !(s.eph && gone(s.at, 7 * 86_400)),
+                dies => dies > now,
+            });
+            saved.out.retain(|s| match s.dies {
+                0 => !(s.ttl > 0 && gone(s.at, s.ttl)),
+                dies => dies > now,
+            });
             changed |= before != (saved.inb.len(), saved.out.len());
-            let account = saved.account();
-            let prekeys = account.eph_bundle(&[today, today + 1]);
-            inner.account = Some(account);
-            if changed {
-                self.persist(&mut inner);
+            let device = saved.device_id();
+            if new_day {
+                // The keys of the day are made again (the slots with them).
+                if inner.account.is_some() {
+                    inner.account = Some(saved.account());
+                }
+            } else if let (Some(a), Some(d)) = (inner.account.as_mut(), device) {
+                a.roll_slots(&d, now);
             }
-            prekeys
+            if changed {
+                self.persist(inner);
+            }
+            let day_keys = match (&inner.account, inner.day_sent) {
+                (Some(a), sent) if sent != Some(today) => Some(a.eph_bundle(&[today, today + 1])),
+                _ => None,
+            };
+            (day_keys, device)
         };
-        self.api
-            .call(&Req::put("/e2e/prekeys").with(json!({ "prekeys": prekeys })))
-            .await
-            .map(|_| ())
-            .map_err(|e| e.message)
+        if let Some(prekeys) = day_keys {
+            self.api
+                .call(&Req::put("/e2e/prekeys").with(json!({ "prekeys": prekeys })))
+                .await
+                .map_err(|e| e.message)?;
+            self.lock().day_sent = Some(today);
+        }
+        match device {
+            Some(d) => self.publish_slots(&d, now).await,
+            None => Ok(()),
+        }
+    }
+
+    /// This PC's keys of slots of time on the server, as far ahead as they
+    /// go (`SLOT_AHEAD`), in each level with fewer than `SLOT_REFILL` left.
+    async fn publish_slots(&self, device: &[u8; 16], now: i64) -> Result<(), String> {
+        let d = prim::b64(device);
+        let held_of = |v: &Value| {
+            let mut held = [None; keys::LEVELS];
+            for (l, h) in held.iter_mut().enumerate() {
+                *h = v.get("have").and_then(|a| a.get(l)).and_then(Value::as_i64);
+            }
+            held
+        };
+        let cached = self.lock().slots_held;
+        let held = match cached {
+            Some(h) => h,
+            None => {
+                let v = self
+                    .api
+                    .call(&Req::get(format!("/e2e/slots?device={d}")))
+                    .await
+                    .map_err(|e| e.message)?;
+                let h = held_of(&v);
+                self.lock().slots_held = Some(h);
+                h
+            }
+        };
+        for level in 0..keys::LEVELS {
+            let current = keys::slot_of(level, now);
+            if held[level].is_some_and(|h| h >= current + SLOT_REFILL[level]) {
+                continue;
+            }
+            let from = held[level].map_or(current, |h| (h + 1).max(current));
+            let list = {
+                let inner = self.lock();
+                inner
+                    .account
+                    .as_ref()
+                    .map(|a| a.slot_bundle(device, level, from))
+                    .unwrap_or_default()
+            };
+            for batch in list.chunks(SLOT_BATCH) {
+                let v = self
+                    .api
+                    .call(&Req::put("/e2e/slots").with(json!({ "device": d, "slots": batch })))
+                    .await
+                    .map_err(|e| e.message)?;
+                self.lock().slots_held = Some(held_of(&v));
+            }
+        }
+        Ok(())
     }
 
     // ------------------------------------------------------------ members
@@ -1060,6 +1174,7 @@ impl E2e {
             sender: me,
             at: s.at,
             eph: s.ttl > 0,
+            dies: s.dies,
         })
     }
 
@@ -1199,6 +1314,7 @@ impl E2e {
             })
             .collect();
         m.reply = body.r.as_ref().map(|q| crate::model::ReplyRef {
+            id: q.id,
             author: None,
             author_id: q.u,
             content: q.x.clone(),
@@ -1250,9 +1366,13 @@ impl E2e {
     pub async fn fetch(&self, need: Need) -> Result<(), String> {
         if !need.sids.is_empty() {
             let list = need.sids.iter().map(sid_key).collect::<Vec<_>>().join(",");
+            // This PC's copies too (sealed for its keys of slots of time).
+            let device = self.device().map(|d| prim::b64(&d)).unwrap_or_default();
             let v = self
                 .api
-                .call(&Req::get(format!("/e2e/sessions?ids={list}")))
+                .call(&Req::get(format!(
+                    "/e2e/sessions?ids={list}&device={device}"
+                )))
                 .await
                 .map_err(|e| e.message)?;
             let mut inner = self.lock();
@@ -1277,6 +1397,11 @@ impl E2e {
                         seal::open_from(&me, sender, &msg::session_context(cid, &sid), &sealed)?
                             .try_into()
                             .ok()?;
+                    let id = seal::key_id(&sealed)?;
+                    // Sealed for one of my slots of time: it goes when that
+                    // slot's key does, whatever the server says.
+                    let slot = me.slot_of_key(&id);
+                    let dies = slot.map_or(0, |(l, s)| keys::slot_end(l, s) + keys::SLOT_GRACE);
                     Some((
                         sid,
                         InSession {
@@ -1284,7 +1409,8 @@ impl E2e {
                             cid,
                             sender,
                             at: now_ms(),
-                            eph: seal::key_id(&sealed).is_some_and(|id| me.is_eph(&id)),
+                            eph: slot.is_some() || me.is_eph(&id),
+                            dies,
                         },
                     ))
                 })();
@@ -1335,21 +1461,29 @@ impl E2e {
         cid: i64,
         allowed: Option<&Allowed>,
         ttl: i64,
+        x: Option<i64>,
     ) -> Result<(OutSession, Vec<i64>), String> {
+        // In a conversation whose messages disappear, for when they do.
+        let at = x.filter(|_| ttl > 0);
+        let path = match at {
+            Some(at) => format!("/channels/{cid}/e2e/readers?at={at}"),
+            None => format!("/channels/{cid}/e2e/readers"),
+        };
         let v = self
             .api
-            .call(&Req::get(format!("/channels/{cid}/e2e/readers")))
+            .call(&Req::get(path))
             .await
             .map_err(|e| e.message)?;
         let me = self.me().ok_or_else(no_keys_text)?;
-        let today = keys::day_of(now_ms());
+        let mine = self.device();
         let mut bundles = Vec::new();
         let mut missing = Vec::new();
         let mut ids = HashSet::new();
-        // In a conversation whose messages disappear, each reader's key of
-        // the day (signed by their identity): the session goes to it, so it
-        // can no longer be opened once they drop it.
-        let mut eph: HashMap<i64, Vec<u8>> = HashMap::new();
+        // There, each reader's PCs with their key of the slot of time the
+        // messages disappear in (signed by the reader's identity): the
+        // session goes to them, so it can no longer be opened once the
+        // slot is over. My own PC keeps its own key (`out`).
+        let mut slots: HashMap<i64, Vec<keys::SlotPub>> = HashMap::new();
         for r in v
             .get("readers")
             .and_then(Value::as_array)
@@ -1362,21 +1496,23 @@ impl E2e {
             ids.insert(uid);
             match r.get("keys").and_then(|k| Bundle::parse(uid, k)) {
                 Some(b) => {
-                    if ttl > 0 && uid != me {
-                        match r
-                            .get("eph")
-                            .and_then(|e| keys::parse_eph(uid, &b.identity, e))
-                        {
-                            Some((day, kem))
-                                if day <= today + 1 && day >= today - msg::SESSION_DAYS =>
-                            {
-                                eph.insert(uid, kem);
-                            }
-                            _ => {
-                                missing.push(uid);
-                                continue;
-                            }
+                    if let Some(at) = at {
+                        let pcs: Vec<keys::SlotPub> = r
+                            .get("slots")
+                            .and_then(Value::as_array)
+                            .into_iter()
+                            .flatten()
+                            .filter_map(|s| keys::parse_slot(uid, &b.identity, s))
+                            .filter(|s| s.slot == keys::slot_of(s.level, at))
+                            .filter(|s| uid != me || Some(s.device) != mine)
+                            .collect();
+                        // Nothing of theirs can open it: an app from before the
+                        // slots, or no PC of theirs opened for too long.
+                        if pcs.is_empty() && uid != me {
+                            missing.push(uid);
+                            continue;
                         }
+                        slots.insert(uid, pcs);
                     }
                     bundles.push(b);
                 }
@@ -1422,20 +1558,27 @@ impl E2e {
             }
             _ => {}
         }
-        let (session, sealed) = match self.plan_session(cid, me, bundles, ttl, &eph)? {
+        let (session, sealed, seals) = match self.plan_session(cid, me, bundles, ttl, at, &slots)? {
             Plan::Keep(s) => return Ok((s, missing)),
-            Plan::New(s, sealed) => (s, sealed),
+            Plan::New(s, sealed, seals) => (s, sealed, seals),
         };
-        self.api
-            .call(
-                &Req::post(format!("/channels/{cid}/e2e/sessions"))
-                    .with(json!({ "sid": sid_key(&session.sid), "keys": sealed })),
-            )
-            .await
-            .map_err(|e| e.message)?;
+        // Nobody else can open it (the readers' apps have no keys for it
+        // yet, and this is my only PC): its key stays here alone.
+        if !sealed.is_empty() || !seals.is_empty() {
+            self.api
+                .call(
+                    &Req::post(format!("/channels/{cid}/e2e/sessions")).with(json!({
+                        "sid": sid_key(&session.sid), "keys": sealed, "seals": seals,
+                    })),
+                )
+                .await
+                .map_err(|e| e.message)?;
+        }
         let mut inner = self.lock();
         if let Some(saved) = inner.saved.as_mut() {
-            saved.out.retain(|s| s.cid != cid);
+            // One keyed by slots of time stays until its key goes (`tick`):
+            // nothing else opens what it carried on this PC.
+            saved.out.retain(|s| s.cid != cid || s.dies > 0);
             saved.out.push(session.clone());
         }
         self.persist(&mut inner);
@@ -1451,13 +1594,38 @@ impl E2e {
         me: i64,
         bundles: Vec<Bundle>,
         ttl: i64,
-        eph: &HashMap<i64, Vec<u8>>,
+        at: Option<i64>,
+        slots: &HashMap<i64, Vec<keys::SlotPub>>,
     ) -> Result<Plan, String> {
         let mut inner = self.lock();
         let mut readers = Vec::new();
         let mut changed = Vec::new();
-        let mut usable = Vec::new();
-        let today = keys::day_of(now_ms());
+        // Each one it is sealed for: an account (to its X-Wing key), or,
+        // keyed by slots of time, one PC of it, with when that copy goes.
+        let mut usable: Vec<(Bundle, Option<OnePc>)> = Vec::new();
+        // The times its messages may disappear at, which every slot it is
+        // sealed for covers (this PC's own included), and when this PC's
+        // copy of the key goes.
+        let (mut lo, mut hi, mut mine_dies) = (i64::MIN, i64::MAX, 0);
+        let mut cover = |level: usize, slot: i64| {
+            lo = lo.max(keys::slot_start(level, slot));
+            hi = hi.min(keys::slot_end(level, slot) - 1);
+            keys::slot_end(level, slot) + keys::SLOT_GRACE
+        };
+        let pcs = |uid: i64, b: &Bundle| -> Vec<(Bundle, keys::SlotPub)> {
+            slots
+                .get(&uid)
+                .into_iter()
+                .flatten()
+                .map(|p| {
+                    let b = Bundle {
+                        kem: p.kem.clone(),
+                        ..b.clone()
+                    };
+                    (b, p.clone())
+                })
+                .collect()
+        };
         for b in bundles {
             if b.uid == me {
                 // Mine is the one this PC has.
@@ -1469,36 +1637,39 @@ impl E2e {
                         "O servidor entregou outra chave em meu nome: nada foi enviado.".into(),
                     );
                 }
-                // My other PCs: to today's key of mine too, when the
-                // messages disappear (they make the same keys of the day).
-                let b = match inner.account.as_ref().and_then(|a| a.eph_of(today)) {
-                    Some(k) if ttl > 0 => Bundle {
-                        kem: k.public.clone(),
-                        ..b
-                    },
-                    _ if ttl > 0 => return Err(no_keys_text()),
-                    _ => b,
+                let Some(at) = at else {
+                    readers.push((me, prim::b64(&b.kid())));
+                    usable.push((b, None));
+                    continue;
                 };
-                readers.push((me, prim::b64(&b.kid())));
-                usable.push(b);
+                // This PC keeps the key itself until its own slot of `at`
+                // is over; my other PCs get it sealed to theirs.
+                let Some((l, s)) = inner.account.as_ref().and_then(|a| a.slot_for(at)) else {
+                    return Err(no_keys_text());
+                };
+                mine_dies = cover(l, s);
+                for (pb, p) in pcs(me, &b) {
+                    let dies = cover(p.level, p.slot);
+                    readers.push((me, prim::b64(&pb.kid())));
+                    usable.push((pb, Some((p.device, dies))));
+                }
                 continue;
             }
             match self.take_bundle(&mut inner, b.clone()) {
                 Trust::Changed => changed.push(b.uid),
                 // Gets nothing (session_for left them out already).
                 Trust::Unlisted => {}
-                Trust::New | Trust::Same => {
-                    // To their key of the day, when the messages disappear.
-                    let b = match eph.get(&b.uid) {
-                        Some(kem) if ttl > 0 => Bundle {
-                            kem: kem.clone(),
-                            ..b
-                        },
-                        _ if ttl > 0 => continue,
-                        _ => b,
-                    };
+                Trust::New | Trust::Same if at.is_none() => {
                     readers.push((b.uid, prim::b64(&b.kid())));
-                    usable.push(b);
+                    usable.push((b, None));
+                }
+                // Each of their PCs, to its key of the slot.
+                Trust::New | Trust::Same => {
+                    for (pb, p) in pcs(b.uid, &b) {
+                        let dies = cover(p.level, p.slot);
+                        readers.push((b.uid, prim::b64(&pb.kid())));
+                        usable.push((pb, Some((p.device, dies))));
+                    }
                 }
             }
         }
@@ -1511,24 +1682,39 @@ impl E2e {
         readers.sort();
         let now = now_ms();
         let saved = inner.saved.as_ref().ok_or_else(no_keys_text)?;
-        if let Some(s) = saved.out.iter().find(|s| s.cid == cid)
-            && s.fits(&readers, now, ttl)
+        if let Some(s) = saved
+            .out
+            .iter()
+            .rev()
+            .find(|s| s.cid == cid && s.fits(&readers, now, ttl, at))
         {
             return Ok(Plan::Keep(s.clone()));
         }
+        let keyed = at.is_some();
         let session = OutSession {
             ttl,
+            lo: if keyed { lo } else { 0 },
+            hi: if keyed { hi } else { 0 },
+            dies: mine_dies,
             ..OutSession::new(cid, readers, now)
         };
         let account = inner.account.as_ref().ok_or_else(no_keys_text)?;
         let context = msg::session_context(cid, &session.sid);
         let mut sealed = serde_json::Map::new();
-        for b in &usable {
+        let mut seals = Vec::new();
+        for (b, pc) in &usable {
             let s = seal::seal_to(account.uid, b, &context, &session.key)
                 .ok_or("não deu para selar a chave da sessão")?;
-            sealed.insert(b.uid.to_string(), json!(prim::b64(&s)));
+            match pc {
+                Some((device, dies)) => seals.push(json!({
+                    "u": b.uid, "d": prim::b64(device), "k": prim::b64(&s), "x": dies,
+                })),
+                None => {
+                    sealed.insert(b.uid.to_string(), json!(prim::b64(&s)));
+                }
+            }
         }
-        Ok(Plan::New(session, sealed))
+        Ok(Plan::New(session, sealed, seals))
     }
 
     /// `body` sealed for conversation `cid`: the envelope to send, and the
@@ -1540,15 +1726,18 @@ impl E2e {
         allowed: Option<&Allowed>,
         ttl: i64,
     ) -> Result<(Value, Vec<i64>), String> {
-        let (session, missing) = self.session_for(cid, allowed, ttl).await?;
+        // In a conversation whose messages disappear, when this one does
+        // (an edit keeps the time of the message it edits): the session is
+        // keyed to the slot of time it falls in.
+        let x = body.x.or_else(|| (ttl > 0).then(|| now_ms() + ttl * 1000));
+        let (session, missing) = self.session_for(cid, allowed, ttl, x).await?;
         let mut inner = self.lock();
-        // My copy of the record goes in it, for the readers to compare; and,
-        // in a conversation whose messages disappear, when this one does
-        // (signed with the rest: the readers' apps drop it then).
+        // My copy of the record goes in it, for the readers to compare; and
+        // when it disappears (signed with the rest: the readers' apps drop
+        // it then).
         let body = Body {
             h: Self::my_head(&inner),
-            // (An edit keeps the time of the message it edits.)
-            x: body.x.or_else(|| (ttl > 0).then(|| now_ms() + ttl * 1000)),
+            x,
             ..body.clone()
         };
         let account = inner.account.as_ref().ok_or_else(no_keys_text)?;

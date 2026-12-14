@@ -79,13 +79,20 @@ impl Core {
         let id = self.memo_seq;
         let stamp = chrono::Local::now().format("%Y%m%d-%H%M%S");
         let name = format!("{}-{stamp}.ogg", t!("memo.file_name"));
-        let path = crate::clip::place_for(&self.paste_dir, &name);
+        // Where messages disappear it stays in memory: nothing of it on
+        // disk (the path is then only its name).
+        let in_memory = self.ttl_of(cid) > 0;
+        let path = if in_memory {
+            PathBuf::from(&name)
+        } else {
+            crate::clip::place_for(&self.paste_dir, &name)
+        };
         let (tx, ctx) = (self.tx.clone(), self.ctx.clone());
         let done = move |ended| {
             let _ = tx.send(Msg::Memo { id, ended });
             ctx.request_repaint();
         };
-        match Recorder::start(self.voice.noise(), path, done) {
+        match Recorder::start(self.voice.noise(), path, in_memory, done) {
             Ok(recorder) => {
                 self.memo = Some(Memo {
                     cid,
@@ -164,10 +171,23 @@ impl Core {
         else {
             return;
         };
-        let (key, path) = (key(&file.path), file.path.clone());
-        match self.media.get(&key) {
-            Some(p) if p.playing() => p.pause(),
-            _ => self.media.play_file(&key, &path),
+        let key = key(&file.path);
+        let playing = self.media.get(&key).is_some_and(|p| p.playing());
+        if playing {
+            if let Some(p) = self.media.get(&key) {
+                p.pause();
+            }
+        } else {
+            let file = (**file).clone();
+            self.play_recording(&key, &file);
+        }
+    }
+
+    /// The recording waiting in the composer, from its file or from memory.
+    fn play_recording(&mut self, key: &str, file: &PendingFile) {
+        match &file.bytes {
+            Some(bytes) => self.media.play_bytes(key, &file.name, bytes.clone()),
+            None => self.media.play_file(key, &file.path),
         }
     }
 
@@ -181,14 +201,15 @@ impl Core {
         else {
             return;
         };
-        let (key, path) = (key(&file.path), file.path.clone());
+        let key = key(&file.path);
         let length = file.voice.as_ref().map_or(0, |v| v.ms);
         if !self
             .media
             .peek(&key)
             .is_some_and(crate::media::Player::playing)
         {
-            self.media.play_file(&key, &path);
+            let file = (**file).clone();
+            self.play_recording(&key, &file);
         }
         seek(self.media.get(&key), fraction, length);
     }
@@ -231,8 +252,13 @@ impl Core {
                     .file_name()
                     .map(|n| n.to_string_lossy().into_owned())
                     .unwrap_or_default();
+                let size = match &r.bytes {
+                    Some(b) => b.len() as u64,
+                    None => std::fs::metadata(&r.path).map_or(0, |m| m.len()),
+                };
                 let file = PendingFile {
-                    size: std::fs::metadata(&r.path).map_or(0, |m| m.len()),
+                    size,
+                    bytes: r.bytes,
                     path: r.path,
                     name,
                     uploaded: None,

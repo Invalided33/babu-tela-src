@@ -236,7 +236,8 @@ fn bar(ui: &mut Ui, player: Option<&media::Player>, url: &str, acts: &mut Acts) 
     );
 }
 
-/// The enlarged view (Modal::Player).
+/// The enlarged view (Modal::Player): a video or a sound, or a picture of a
+/// message that disappears (which never opens in another program).
 pub fn enlarged(ui: &mut Ui, core: &Core, a: &Attachment, acts: &mut Acts) {
     ui.horizontal(|ui| {
         widgets::ellipsis(ui, &a.name, theme::bold(15.0), TEXT());
@@ -244,6 +245,25 @@ pub fn enlarged(ui: &mut Ui, core: &Core, a: &Attachment, acts: &mut Acts) {
     ui.add_space(8.0);
     let screen = ui.ctx().content_rect();
     let max = vec2(ui.available_width(), (screen.height() * 0.7).max(240.0));
+    if a.kind == Kind::Image {
+        ui.vertical_centered(|ui| {
+            match core.images.get(&a.url, crate::images::Fit::Within(2048)) {
+                Some(t) => {
+                    let natural = crate::images::Images::size_of(&t);
+                    let scale = (max.x / natural.x).min(max.y / natural.y).min(1.0);
+                    ui.add(
+                        egui::Image::from_texture(egui::load::SizedTexture::from_handle(&t))
+                            .fit_to_exact_size(natural * scale),
+                    );
+                }
+                None => {
+                    ui.add_space(max.y / 2.0 - 12.0);
+                    ui.spinner();
+                }
+            }
+        });
+        return;
+    }
     video(ui, core, a, acts, max, true);
 }
 

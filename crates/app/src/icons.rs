@@ -91,6 +91,7 @@ icons! {
     More => "more",
     Palette => "palette",
     Pause => "pause",
+    Phone => "phone",
     Play => "play",
     Plus => "plus",
     Presentation => "presentation",

@@ -161,33 +161,54 @@ pub fn set_fullscreen(ctx: &egui::Context, on: bool) {
     }
 }
 
+/// A call as its views show it: a server's voice channel, or a direct
+/// conversation's (ui/call.rs).
+pub struct Call {
+    pub cid: i64,
+    pub name: String,
+    pub may_join: bool,
+    pub users: Vec<VoiceUser>,
+}
+
+impl Call {
+    pub fn of_dm(dm: &Dm) -> Call {
+        Call {
+            cid: dm.id,
+            name: dm.user.name().to_owned(),
+            may_join: true,
+            users: dm.voice.clone(),
+        }
+    }
+}
+
 pub fn draw(ui: &mut Ui, core: &mut Core, acts: &mut Acts) {
     let Some((s, c)) = core.current_channel() else {
         return;
     };
-    let (cid, name) = (c.id, c.label().to_owned());
-    let may_join = c.can(P_CONNECT);
-    let users: Vec<VoiceUser> = s.in_voice(cid).to_vec();
+    let call = Call {
+        cid: c.id,
+        name: c.label().to_owned(),
+        may_join: c.can(P_CONNECT),
+        users: s.in_voice(c.id).to_vec(),
+    };
+    view(ui, core, acts, &call);
+}
+
+/// The whole view of a call: a voice channel's, or a direct conversation's
+/// in fullscreen (outside it, that one sits over the messages: ui/call.rs).
+pub fn view(ui: &mut Ui, core: &mut Core, acts: &mut Acts, call: &Call) {
+    let (cid, may_join, users) = (call.cid, call.may_join, &call.users);
     let joined = core.voice.channel_id() == Some(cid);
     let show_members = core.show_members;
     // Fullscreen is the call alone: no header, no bar (its buttons float
     // over it), the enlarged video edge to edge.
     let fullscreen = is_fullscreen(ui.ctx());
-    // A presentation fills the view, unless it was set aside for the
-    // people's tiles (until it is brought back, or another one begins).
-    let presentation = if joined {
-        super::slides::shown(core, &users)
-    } else {
-        None
-    };
-    let aside: Option<u32> = ui.data(|d| d.get_temp(super::slides::set_aside(cid)));
-    let set_aside = presentation.as_ref().is_some_and(|p| aside == Some(p.id));
-    let slides = presentation.filter(|p| aside != Some(p.id));
+    let (slides, set_aside) = presentation(ui, core, call, joined);
     if !fullscreen {
         super::header(ui, "stage-head", |ui| {
             ui.add(Icon::Speaker.tinted(MUTED()));
             ui.label(
-                egui::RichText::new(&name)
+                egui::RichText::new(&call.name)
                     .font(theme::bold(15.0))
                     .color(TEXT()),
             );
@@ -245,19 +266,7 @@ pub fn draw(ui: &mut Ui, core: &mut Core, acts: &mut Acts) {
     };
     let wanted = egui::CentralPanel::default()
         .frame(frame)
-        .show(ui, |ui| {
-            if let Some(p) = &slides {
-                return super::slides::draw(ui, core, p, &users, cid, acts);
-            }
-            // Someone is presenting but the viewer hasn't opted in: show
-            // a banner with an "Assistir" button, then the normal tiles.
-            super::slides::presenting_banner(ui, core, &users);
-            if users.is_empty() {
-                super::empty(ui, t!("stage.empty_title"), t!("stage.empty_text"));
-                return HashMap::new();
-            }
-            tiles(ui, core, &users, joined, cid, acts)
-        })
+        .show(ui, |ui| body(ui, core, call, joined, slides.as_ref(), acts))
         .inner;
     if fullscreen {
         // A screen enlarged and watched (someone's, or mine): the bar can
@@ -272,30 +281,86 @@ pub fn draw(ui: &mut Ui, core: &mut Core, acts: &mut Acts) {
         });
         fullscreen_bar(ui, core, acts, cid, joined, may_join, screen);
     }
-    if joined {
-        // While videos are shown, the view says so at least twice a second,
-        // or their senders would take it for gone (the frames that the
-        // pictures themselves bring may stop: a still screen sends none).
-        if !wanted.is_empty() {
-            ui.ctx()
-                .request_repaint_after(std::time::Duration::from_millis(400));
-        }
-        core.voice.want_videos(wanted);
-        // A screen enlarged is the one heard (a presentation over the
-        // view leaves none enlarged, and one not watched is not heard).
-        // Mine never plays here: watching it enlarged leaves the others'
-        // sound as it was.
-        let zoomed: Option<i64> = ui.data(|d| d.get_temp(zoom_id(cid)));
-        let focus = zoomed.filter(|uid| {
-            slides.is_none()
-                && *uid != core.me_id()
-                && core.voice.watching(*uid)
-                && users
-                    .iter()
-                    .any(|u| u.user_id == *uid && u.video == Some(Video::Screen))
-        });
-        core.voice.set_screen_focus(focus);
+    follow(ui, core, call, joined, slides.is_some(), wanted);
+}
+
+/// The presentation shown over a call, and whether one is set aside: a
+/// presentation fills the view, unless it was set aside for the people's
+/// tiles (until it is brought back, or another one begins).
+pub(super) fn presentation(
+    ui: &Ui,
+    core: &Core,
+    call: &Call,
+    joined: bool,
+) -> (Option<crate::slides::View>, bool) {
+    let shown = if joined {
+        super::slides::shown(core, &call.users)
+    } else {
+        None
+    };
+    let aside: Option<u32> = ui.data(|d| d.get_temp(super::slides::set_aside(call.cid)));
+    let set_aside = shown.as_ref().is_some_and(|p| aside == Some(p.id));
+    (shown.filter(|p| aside != Some(p.id)), set_aside)
+}
+
+/// What a call's view holds: the presentation, or everyone's tile. Says
+/// which copy of whose video to receive.
+pub(super) fn body(
+    ui: &mut Ui,
+    core: &Core,
+    call: &Call,
+    joined: bool,
+    slides: Option<&crate::slides::View>,
+    acts: &mut Acts,
+) -> HashMap<i64, Layer> {
+    if let Some(p) = slides {
+        return super::slides::draw(ui, core, p, &call.users, call.cid, acts);
     }
+    // Someone is presenting but the viewer hasn't opted in: show a banner
+    // with an "Assistir" button, then the normal tiles.
+    super::slides::presenting_banner(ui, core, &call.users);
+    if call.users.is_empty() {
+        super::empty(ui, t!("stage.empty_title"), t!("stage.empty_text"));
+        return HashMap::new();
+    }
+    tiles(ui, core, &call.users, joined, call.cid, acts)
+}
+
+/// After a call's view is drawn, while I am in the call: the videos it
+/// wants, and the screen heard enlarged.
+pub(super) fn follow(
+    ui: &Ui,
+    core: &mut Core,
+    call: &Call,
+    joined: bool,
+    slides: bool,
+    wanted: HashMap<i64, Layer>,
+) {
+    if !joined {
+        return;
+    }
+    // While videos are shown, the view says so at least twice a second, or
+    // their senders would take it for gone (the frames that the pictures
+    // themselves bring may stop: a still screen sends none).
+    if !wanted.is_empty() {
+        ui.ctx()
+            .request_repaint_after(std::time::Duration::from_millis(400));
+    }
+    core.voice.want_videos(wanted);
+    // A screen enlarged is the one heard (a presentation over the view
+    // leaves none enlarged, and one not watched is not heard). Mine never
+    // plays here: watching it enlarged leaves the others' sound as it was.
+    let zoomed: Option<i64> = ui.data(|d| d.get_temp(zoom_id(call.cid)));
+    let focus = zoomed.filter(|uid| {
+        !slides
+            && *uid != core.me_id()
+            && core.voice.watching(*uid)
+            && call
+                .users
+                .iter()
+                .any(|u| u.user_id == *uid && u.video == Some(Video::Screen))
+    });
+    core.voice.set_screen_focus(focus);
 }
 
 /// The call's buttons over the call in fullscreen: all of them (the side
@@ -348,7 +413,7 @@ fn fullscreen_bar(
                         } else if may_join
                             && Button::primary(t!("stage.join_call")).show(ui).clicked()
                         {
-                            acts.later(move |c| c.join_voice(cid));
+                            acts.later(move |c| c.enter_call(cid));
                         }
                         ui.add_space(6.0);
                         if let Some(uid) = screen

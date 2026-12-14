@@ -97,6 +97,12 @@ pub struct Images {
     api: Arc<Api>,
     dir: PathBuf,
     cache: Mutex<Cache>,
+    /// The pictures of messages that disappear, and when (ms): their copy
+    /// on disk says so in its name, and goes then even if the app was
+    /// closed meanwhile (`prune`). And those whose message went, which a
+    /// load still under way does not bring back.
+    expiring: Mutex<HashMap<String, i64>>,
+    gone: Mutex<std::collections::HashSet<String>>,
 }
 
 impl Images {
@@ -116,6 +122,8 @@ impl Images {
                 map: HashMap::new(),
                 swept: Instant::now(),
             }),
+            expiring: Mutex::new(HashMap::new()),
+            gone: Mutex::new(std::collections::HashSet::new()),
         });
         let dir = images.dir.clone();
         images.rt.spawn_blocking(move || prune(&dir));
@@ -151,13 +159,55 @@ impl Images {
                     Slot::Failed
                 }
             };
+            let gone = me
+                .gone
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .contains(&key.0);
             let mut cache = me.cache.lock().unwrap_or_else(PoisonError::into_inner);
-            cache.map.insert(key, slot);
-            cache.trim(MAX_TEXTURES);
+            if gone {
+                cache.map.remove(&key);
+            } else {
+                cache.map.insert(key, slot);
+                cache.trim(MAX_TEXTURES);
+            }
             drop(cache);
             me.ctx.request_repaint();
         });
         None
+    }
+
+    /// The picture at `url` is a message's that disappears at `x` (ms):
+    /// its copy on disk goes then, even with the app closed meanwhile.
+    pub fn expires(&self, url: &str, x: i64) {
+        self.expiring
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(url.to_owned(), x);
+    }
+
+    /// The picture at `url`'s message is gone: its texture goes from memory
+    /// and its copy from disk.
+    pub fn forget(&self, url: &str) {
+        self.gone
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(url.to_owned());
+        self.cache
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .map
+            .retain(|(u, _), _| u != url);
+        let paths = [self.cache_path(url), self.plain_path(url)];
+        self.expiring
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(url);
+        self.rt.spawn_blocking(move || {
+            for p in paths {
+                let _ = std::fs::remove_file(p);
+            }
+        });
     }
 
     /// The natural size of a loaded picture, for laying it out.
@@ -166,7 +216,26 @@ impl Images {
         Vec2::new(w as f32, h as f32)
     }
 
+    /// Where the copy of `url` is kept: one of a message that disappears
+    /// has when in its name (`expires`).
     fn cache_path(&self, url: &str) -> PathBuf {
+        let x = self
+            .expiring
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(url)
+            .copied();
+        match x {
+            Some(x) => {
+                let mut p = self.plain_path(url).into_os_string();
+                p.push(format!("-{x}"));
+                PathBuf::from(p)
+            }
+            None => self.plain_path(url),
+        }
+    }
+
+    fn plain_path(&self, url: &str) -> PathBuf {
         let h = Sha256::digest(url.as_bytes());
         self.dir.join(hex::encode(&h[..16]))
     }
@@ -241,20 +310,28 @@ fn touch(path: &std::path::Path) {
     }
 }
 
-/// Removes copies nobody has looked at for a month.
+/// Removes copies nobody has looked at for a month, and those of messages
+/// whose time came (`<hash>-<when>`).
 fn prune(dir: &std::path::Path) {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
     };
     let now = SystemTime::now();
+    let now_ms = chrono::Utc::now().timestamp_millis();
     for entry in entries.flatten() {
+        let name = entry.file_name();
+        let gone = name
+            .to_string_lossy()
+            .rsplit_once('-')
+            .and_then(|(_, x)| x.parse::<i64>().ok())
+            .is_some_and(|x| x <= now_ms);
         let old = entry
             .metadata()
             .and_then(|m| m.modified())
             .ok()
             .and_then(|t| now.duration_since(t).ok())
             .is_some_and(|age| age > KEEP_FOR);
-        if old {
+        if old || gone {
             let _ = std::fs::remove_file(entry.path());
         }
     }

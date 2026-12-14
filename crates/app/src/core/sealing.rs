@@ -267,6 +267,14 @@ impl Core {
         }
     }
 
+    /// Whether `url` is a file of a message that disappears.
+    pub fn timed_file(&self, url: &str) -> bool {
+        self.msgs.values().flat_map(|st| st.list.iter()).any(|m| {
+            m.body.as_ref().is_some_and(|b| b.x.is_some())
+                && m.attachments.iter().any(|a| a.url == url)
+        })
+    }
+
     /// How long the messages of conversation `cid` last (s); 0 for good.
     pub fn ttl_of(&self, cid: i64) -> i64 {
         if let Some(d) = self.dms.iter().find(|d| d.id == cid) {
@@ -278,32 +286,35 @@ impl Core {
             .map_or(0, |c| c.ttl)
     }
 
-    /// The day's round of the keys of conversations whose messages
-    /// disappear (e2e/mod.rs `day`), now and at the start of every next
-    /// day (UTC): nothing runs in between. A new round makes the wait of
-    /// the one before it moot (`Msg::NewDay`).
+    /// The round of the keys of conversations whose messages disappear
+    /// (e2e/mod.rs `tick`), now and at the start of every minute after:
+    /// the finest slots of time go by the minute, and their keys with
+    /// them. A new round makes the wait of the one before it moot
+    /// (`Msg::NewDay`).
     pub(super) fn new_day(&mut self) {
         self.day_round += 1;
         let round = self.day_round;
-        let now = chrono::Utc::now().timestamp_millis();
-        self.day_done = e2e::keys::day_of(now);
+        self.day_done = chrono::Utc::now().timestamp_millis();
         let e2e = self.e2e.clone();
         self.spawn(async move {
-            if let Err(e) = e2e.day().await {
-                crate::logln!("e2e: as chaves do dia: {e}");
+            if let Err(e) = e2e.tick().await {
+                crate::logln!("e2e: as chaves dos prazos: {e}");
             }
-            // A minute into the next day, so clocks a little apart agree.
+            // A second into the next minute, so clocks a little apart agree.
             let now = chrono::Utc::now().timestamp_millis();
-            let next = (e2e::keys::day_of(now) + 1) * 86_400_000 + 60_000;
+            let next = (now.div_euclid(60_000) + 1) * 60_000 + 1_000;
             tokio::time::sleep(std::time::Duration::from_millis((next - now).max(0) as u64)).await;
             Msg::NewDay(round)
         });
     }
 
-    /// The round, if the day turned since the last one (the wait for it
-    /// may have slept with the PC).
+    /// The round, if the last one is a while ago (its wait may have slept
+    /// with the PC).
     pub(super) fn new_day_if_due(&mut self) {
-        if e2e::keys::day_of(chrono::Utc::now().timestamp_millis()) != self.day_done {
+        let since = chrono::Utc::now()
+            .timestamp_millis()
+            .saturating_sub(self.day_done);
+        if since > 2 * 60_000 {
             self.new_day();
         }
     }
@@ -315,6 +326,12 @@ impl Core {
             return;
         };
         if self.expiring.insert(m.id) {
+            // Its files never go to disk decrypted, and its pictures' copy
+            // there (encrypted) goes at its time, app open or not.
+            for a in &m.attachments {
+                self.media.keep_off_disk(&a.url);
+                self.images.expires(&a.url, x);
+            }
             self.expire_at(m.channel_id, m.id, x);
         }
     }
@@ -349,15 +366,32 @@ impl Core {
         }
     }
 
+    /// The clock in a conversation's header: how long its messages last,
+    /// with the time it has now in the picker of one's own.
+    pub fn open_ttl(&mut self, cid: i64) {
+        let now = self.ttl_of(cid);
+        let (amount, unit) = if now > 0 {
+            crate::ttl::split(now)
+        } else {
+            (1, 1)
+        };
+        self.open_modal(Modal::Ttl {
+            cid,
+            amount: amount.to_string(),
+            unit,
+            error: false,
+        });
+    }
+
     /// Sets how long the messages of `cid` last (`ttl` seconds; 0 for good).
     pub fn set_ttl(&mut self, cid: i64, ttl: i64) {
         self.modal = None;
         self.call(
             Req::put(format!("/channels/{cid}/ttl")).with(json!({ "ttl": ttl })),
             Then::Toast(if ttl > 0 {
-                crate::t!("core.ttl_warn").into()
+                crate::tf!("core.ttl_warn", time = crate::ttl::text(ttl))
             } else {
-                "As mensagens novas desta conversa ficam.".into()
+                crate::t!("core.ttl_kept").into()
             }),
             ErrTo::Toast,
         );
@@ -372,8 +406,18 @@ impl Core {
         })
     }
 
-    /// The quote of the message being answered, as the reply carries it.
-    pub(super) fn quote_of(m: &Message) -> Quote {
+    /// The quote of the message being answered, as the reply carries it. In
+    /// a conversation whose messages disappear (`timed`), only which
+    /// message and whose: a copy of what it says would outlive it in the
+    /// reply.
+    pub(super) fn quote_of(m: &Message, timed: bool) -> Quote {
+        if timed {
+            return Quote {
+                id: m.id,
+                u: m.author_id(),
+                ..Quote::default()
+            };
+        }
         Quote {
             id: m.id,
             u: m.author_id(),
@@ -433,11 +477,7 @@ impl Core {
             .map(|u| self.user(*u).name().to_owned())
             .collect();
         if !names.is_empty() {
-            self.toast(format!(
-                "{} não vai conseguir ler: o app ainda não tem as chaves para isso (uma versão \
-                 antiga ou, numa conversa de mensagens temporárias, mais de uma semana fechado).",
-                names.join(", ")
-            ));
+            self.toast(crate::tf!("core.cant_read", names = names.join(", ")));
         }
     }
 
@@ -527,6 +567,13 @@ impl Core {
     pub fn open_attachment(&mut self, a: Attachment) {
         if !crate::net::opens_on_click(&a) {
             self.save_attachment(a);
+            return;
+        }
+        // A message's that disappears opens here, enlarged: another
+        // program would keep its own copy (its thumbnails, its list of
+        // recent files), out of the app's reach.
+        if self.timed_file(&a.url) {
+            self.open_modal(Modal::Player { attachment: a });
             return;
         }
         let api = self.api.clone();

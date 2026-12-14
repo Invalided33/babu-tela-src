@@ -31,6 +31,8 @@ use crate::shell::Shell;
 use crate::sounds::{Cue, Sounds};
 use crate::voice::Voice;
 
+pub mod calls;
+pub mod invites;
 pub mod memo;
 mod sealing;
 pub mod tasks;
@@ -158,6 +160,10 @@ pub struct PendingFile {
     pub key: Option<crate::e2e::FileKey>,
     /// A voice message recorded here (core/memo.rs): its length and shape.
     pub voice: Option<VoiceNote>,
+    /// Kept in memory alone: a picture pasted or a voice message recorded
+    /// where messages disappear, never written to disk (`path` is then
+    /// only its name).
+    pub bytes: Option<Arc<Vec<u8>>>,
 }
 
 /// A message's file saved where the person chose ("Baixar"), or on its way
@@ -317,9 +323,14 @@ pub enum Modal {
     Invite {
         code: String,
     },
-    /// How long the messages of conversation `cid` last.
+    /// How long the messages of conversation `cid` last: a choice of the
+    /// first ones (ttl.rs `PRESETS`), or a time of one's own, `amount` of
+    /// `unit` (ttl.rs `UNITS`), with what is wrong with it.
     Ttl {
         cid: i64,
+        amount: String,
+        unit: usize,
+        error: bool,
     },
     ServerSettings {
         sid: i64,
@@ -604,6 +615,9 @@ pub enum Msg {
     /// A picture pasted (Ctrl+V), written where it waits for the message,
     /// or why not.
     Pasted(Result<PathBuf, String>),
+    /// The picture on the clipboard as it was pasted, its name and its
+    /// PNG, in memory (`Core::pasted` decides where it waits).
+    PastedMemory(Result<(String, Vec<u8>), String>),
     /// How the recording of voice message `id` ended (core/memo.rs).
     Memo {
         id: u64,
@@ -653,6 +667,11 @@ pub enum Msg {
         iid: String,
         seq: u64,
         result: Result<tasks::Saved, String>,
+    },
+    /// What invite `code` leads to, for its card (core/invites.rs).
+    Invite {
+        code: String,
+        res: ApiResult,
     },
 }
 
@@ -738,7 +757,17 @@ pub enum Then {
     Toast(String),
     CloseModal,
     CloseModalToast(String),
+    /// A server just created: there it goes.
     Arrive,
+    /// Through an invite: in (there it goes), or asked (a private server).
+    /// `secret` is the link's, which signs my entry (e2e/members.rs);
+    /// `card`, the invite's code when it came from a message's card
+    /// (core/invites.rs), and none from the "+" of the rail, whose window
+    /// closes.
+    Join {
+        secret: Option<[u8; 32]>,
+        card: Option<String>,
+    },
     RoleCreated,
     OpenDm,
     Invite,
@@ -807,14 +836,17 @@ pub struct Core {
     warned_old: HashSet<i64>,
     /// This PC asking another of the account for the keys (its code).
     pub provision: Option<crate::e2e::provision::Request>,
-    /// The secret of the invite link being used to join (e2e/members.rs),
-    /// which never goes to the server: my entry is signed with it.
-    pub joining: Option<[u8; 32]>,
+    /// The invites the messages on screen show cards for (core/invites.rs).
+    pub invites: invites::Invites,
+    /// The calls of direct conversations: what rings, and mine
+    /// (core/calls.rs).
+    pub calls: calls::Calls,
     /// Private servers I asked to join with a signed invite: the owner it
     /// names is pinned once I am in (`invite_owner`).
     asked_with: HashMap<i64, ([u8; 32], crate::e2e::members::InviteCert)>,
-    /// The round of the keys of the day (sealing.rs `new_day`): only the
-    /// latest one's wait for the next day counts. And the day it ran for.
+    /// The round of the keys of days and slots of time (sealing.rs
+    /// `new_day`, every minute): only the latest one's wait for the next
+    /// counts. And when it last ran (ms).
     day_round: u64,
     day_done: i64,
     /// Messages whose time to go is already waited for (`schedule_expiry`).
@@ -1264,7 +1296,8 @@ impl Core {
             sealing: HashMap::new(),
             warned_old: HashSet::new(),
             provision: None,
-            joining: None,
+            invites: invites::Invites::default(),
+            calls: calls::Calls::default(),
             asked_with: HashMap::new(),
             day_round: 0,
             day_done: i64::MIN,
@@ -1453,6 +1486,13 @@ impl Core {
         }
         self.focused = focused;
         self.voice.tick();
+        // Calls of direct conversations: rings, waits, tones (core/calls.rs).
+        self.calls_tick();
+        // The keys of the slots of time, should the minute's wait have
+        // slept with the PC.
+        if self.e2e.state() == crate::e2e::State::Ready {
+            self.new_day_if_due();
+        }
     }
 
     /// The end of every frame: what arrived before it is on screen now.
@@ -1528,6 +1568,13 @@ impl Core {
                 self.pasting = self.pasting.saturating_sub(1);
                 match result {
                     Ok(path) => self.add_files(vec![path]),
+                    Err(e) => self.toast(crate::tf!("core.paste_failed", e = e)),
+                }
+            }
+            Msg::PastedMemory(result) => {
+                self.pasting = self.pasting.saturating_sub(1);
+                match result {
+                    Ok((name, png)) => self.pasted(name, png),
                     Err(e) => self.toast(crate::tf!("core.paste_failed", e = e)),
                 }
             }
@@ -1632,6 +1679,7 @@ impl Core {
                 seq,
                 result,
             } => self.task_saved(cid, iid, seq, result),
+            Msg::Invite { code, res } => self.invite_info(code, res),
         }
     }
 
@@ -2011,7 +2059,9 @@ impl Core {
             && !silent
         {
             let api = self.api.clone();
-            self.rt.spawn(async move { api.logout(&token).await });
+            let device = self.e2e.device_b64();
+            self.rt
+                .spawn(async move { api.logout(&token, device).await });
         }
         self.api.set_token(None);
         self.shell.save_session(None);
@@ -2023,6 +2073,8 @@ impl Core {
         self.sealing.clear();
         self.warned_old.clear();
         self.asked_with.clear();
+        self.invites.clear();
+        self.calls.clear();
         self.expiring.clear();
         // The boards of tasks, opened with this account's keys.
         self.boards.clear();
@@ -2085,6 +2137,13 @@ impl Core {
                 if let Then::Board(cid) = &then {
                     self.load_board(*cid);
                 }
+                // The invite's card can be clicked again.
+                if let Then::Join {
+                    card: Some(code), ..
+                } = &then
+                {
+                    self.invite_used(code);
+                }
                 // The favourite did not change after all.
                 if let Then::Stickers(before) = then {
                     self.stickers = before;
@@ -2135,10 +2194,18 @@ impl Core {
             }
             Then::Arrive => {
                 self.modal = None;
+                if let Some(id) = int(&value, "id") {
+                    self.arrive(id);
+                }
+            }
+            Then::Join { secret, card } => {
+                match &card {
+                    Some(code) => self.invite_used(code),
+                    None => self.modal = None,
+                }
                 // In through a signed invite: my entry, signed with the key
                 // its link's secret makes (e2e/members.rs). Only asked (a
                 // private server): the entry is whoever accepts it.
-                let secret = self.joining.take();
                 let pending = value.get("pending").and_then(Value::as_bool) == Some(true);
                 if let (Some(secret), Some(sid), Some(inv)) = (
                     secret,
@@ -2401,6 +2468,13 @@ impl Core {
                     .unwrap_or("Algo deu errado");
                 let text = text.to_owned();
                 self.toast(text);
+                // A call the server turned down (gone, no permission, a
+                // block): out of it here too.
+                let refused = d.get("op").and_then(Value::as_str) == Some("voice_join")
+                    && d.get("channelId").and_then(Value::as_i64) == self.voice.channel_id();
+                if refused && self.voice.channel_id().is_some() {
+                    self.voice.leave(false, Cue::Disconnect);
+                }
             }
             // The server turned down a message sent through the gateway.
             "SEND_FAILED" => {
@@ -2650,22 +2724,24 @@ impl Core {
                     .cloned()
                     .and_then(|v| serde_json::from_value(v).ok())
                     .unwrap_or_default();
+                // The call of a direct conversation (core/calls.rs).
+                if self.dms.iter().any(|dm| dm.id == cid) {
+                    self.dm_voice(cid, users);
+                    return;
+                }
                 let Some(s) = self.servers.iter_mut().find(|s| s.id == sid) else {
                     return;
                 };
                 s.set_voice(cid, users.clone());
-                if self.voice.channel_id() == Some(cid)
-                    && let Some(me) = self.me.as_ref().map(|m| m.id)
-                {
-                    self.voice.sync(&users, me);
-                    // The window over my shared screen names who draws
-                    // (ink/overlay.rs), from its own thread.
-                    let names: Vec<(i64, String)> = users
-                        .iter()
-                        .map(|u| (u.user_id, self.user(u.user_id).name().to_owned()))
-                        .collect();
-                    self.voice.ink().set_names(names);
+                if self.voice.channel_id() == Some(cid) {
+                    self.call_people(&users);
                 }
+            }
+            // A call of a direct conversation turned down (core/calls.rs).
+            "CALL_DECLINED" => {
+                let cid = d.get("channelId").and_then(Value::as_i64).unwrap_or(0);
+                let uid = d.get("userId").and_then(Value::as_i64).unwrap_or(0);
+                self.call_declined(cid, uid);
             }
             "SIGNAL" => {
                 let from = d.get("from").and_then(Value::as_i64).unwrap_or(0);
@@ -2731,6 +2807,8 @@ impl Core {
         // still in it (voice_join on the new connection), and make again
         // the connections that were waiting on something lost meanwhile.
         self.voice.rejoin();
+        // What rings in the direct conversations now (core/calls.rs).
+        self.calls_ready();
         // The downloads of files sent directly go on (and those waiting on
         // someone who came back meanwhile).
         self.direct.ready(self.me_id());
@@ -2794,7 +2872,10 @@ impl Core {
         if let Some((secret, inv)) = self.asked_with.remove(&id) {
             self.invite_owner(id, secret, inv, false);
         }
-        if let (Some(vc), Some(me)) = (self.voice.channel_id(), self.me.as_ref().map(|m| m.id)) {
+        // (A direct conversation's call is no server's.)
+        if let (Some(vc), Some(me)) = (self.voice.channel_id(), self.me.as_ref().map(|m| m.id))
+            && !self.dms.iter().any(|d| d.id == vc)
+        {
             let s = self.servers.iter().find(|x| x.id == id);
             let here = s.is_some_and(|s| s.channel(vc).is_some());
             let mine = s.is_some_and(|s| {
@@ -2848,6 +2929,7 @@ impl Core {
     }
 
     fn dm_remove(&mut self, id: i64) {
+        self.call_gone(id);
         self.dms.retain(|d| d.id != id);
         self.msgs.remove(&id);
         self.unread.remove(&id);
@@ -2901,9 +2983,24 @@ impl Core {
     /// A message deleted, or whose time came: it goes from the screen, with
     /// what was under way with it.
     pub(super) fn message_gone(&mut self, cid: i64, id: i64) {
+        let urls: Vec<String> = self
+            .msgs
+            .get(&cid)
+            .and_then(|st| st.list.iter().find(|m| m.id == id))
+            .map(|m| m.attachments.iter().map(|a| a.url.clone()).collect())
+            .unwrap_or_default();
         if let Some(st) = self.msgs.get_mut(&cid) {
             st.list.retain(|m| m.id != id);
         }
+        // What it held goes from this PC too: its files' keys, their
+        // pictures (and their copies on disk), their players, and its
+        // notification in Windows' notification center.
+        for url in &urls {
+            crate::e2e::forget_file(url);
+            self.images.forget(url);
+            self.media.forget(url);
+        }
+        std::thread::spawn(move || crate::notify::remove(id, cid));
         self.fresh_locked.remove(&id);
         self.direct.message_deleted(id);
         if self.editing.as_ref().is_some_and(|e| e.id == id) {
@@ -3021,7 +3118,12 @@ impl Core {
                 }
             }
             let who = m.author.as_ref().map_or("Desconhecido", |a| a.name());
-            let body = if !m.content.is_empty() {
+            // One that disappears says nothing of itself: Windows keeps
+            // notifications in a database of its own, out of the app's reach.
+            let timed = m.body.as_ref().is_some_and(|b| b.x.is_some()) || self.ttl_of(cid) > 0;
+            let body = if timed {
+                crate::t!("core.timed_notification").to_owned()
+            } else if !m.content.is_empty() {
                 m.content.clone()
             } else if m.sticker.is_some() {
                 "Enviou uma figurinha".to_owned()
@@ -3033,11 +3135,18 @@ impl Core {
             } else {
                 "Enviou um anexo".to_owned()
             };
-            self.notify(format!("{who}{place}"), body, view);
+            self.notify_message(format!("{who}{place}"), body, view, (m.id, cid));
         }
     }
 
     fn notify(&self, title: String, body: String, view: View) {
+        self.notify_message(title, body, view, (0, 0));
+    }
+
+    /// A notification; for a message (`of`: its id and its conversation's),
+    /// marked with them, so it leaves the notification center when the
+    /// message goes (`message_gone`).
+    fn notify_message(&self, title: String, body: String, view: View, of: (i64, i64)) {
         if !self.shell.settings().notifications {
             return;
         }
@@ -3048,7 +3157,8 @@ impl Core {
                 let _ = tx.send(Msg::Navigate(view));
                 ctx.request_repaint();
             };
-            if let Err(e) = crate::notify::show(&title, &body, &view.to_launch(), on_click) {
+            let tag = (of.0 != 0).then_some(of);
+            if let Err(e) = crate::notify::show(&title, &body, &view.to_launch(), tag, on_click) {
                 crate::logln!("notificação: {e}");
             }
         });
@@ -3159,14 +3269,13 @@ impl Core {
             || self.servers.iter().any(|s| s.channel(cid).is_some())
     }
 
-    /// Whether `uid` shares a screen in some voice channel.
+    /// Whether `uid` shares a screen in some call.
     pub fn shares_screen(&self, uid: i64) -> bool {
-        self.servers.iter().any(|s| {
-            s.voice
-                .values()
-                .flatten()
-                .any(|v| v.user_id == uid && v.video == Some(Video::Screen))
-        })
+        let screen = |v: &VoiceUser| v.user_id == uid && v.video == Some(Video::Screen);
+        self.servers
+            .iter()
+            .any(|s| s.voice.values().flatten().any(screen))
+            || self.dms.iter().any(|d| d.voice.iter().any(screen))
     }
 
     /// Where a voice channel lives.
@@ -3175,6 +3284,29 @@ impl Core {
         self.servers
             .iter()
             .find_map(|s| s.channel(vc).map(|c| (s, c)))
+    }
+
+    /// The direct conversation whose call I am in.
+    pub fn my_call_dm(&self) -> Option<&Dm> {
+        let vc = self.voice.channel_id()?;
+        self.dms.iter().find(|d| d.id == vc)
+    }
+
+    /// In a call, a server's or a direct conversation's.
+    pub fn in_call(&self) -> bool {
+        self.voice_location().is_some() || self.my_call_dm().is_some()
+    }
+
+    /// Who is in the call of channel `cid` (a voice channel or a direct
+    /// conversation).
+    pub fn call_users(&self, cid: i64) -> &[VoiceUser] {
+        if let Some(d) = self.dms.iter().find(|d| d.id == cid) {
+            return &d.voice;
+        }
+        self.servers
+            .iter()
+            .find(|s| s.channel(cid).is_some())
+            .map_or(&[], |s| s.in_voice(cid))
     }
 
     pub fn find_msg(&self, id: i64) -> Option<&Message> {
@@ -3573,7 +3705,9 @@ impl Core {
     pub fn present(&mut self, path: PathBuf) {
         self.close_modal();
         self.voice.present(path);
-        if let Some((sid, cid)) = self.voice_location().map(|(s, c)| (s.id, c.id)) {
+        if let Some(cid) = self.my_call_dm().map(|d| d.id) {
+            self.go_to(View::Home { channel: Some(cid) });
+        } else if let Some((sid, cid)) = self.voice_location().map(|(s, c)| (s.id, c.id)) {
             self.go_to(View::Server {
                 server: sid,
                 channel: Some(cid),
@@ -4002,8 +4136,28 @@ impl Core {
                 direct: false,
                 key: None,
                 voice: None,
+                bytes: None,
             });
         }
+        self.focus_composer = true;
+    }
+
+    /// A picture pasted where messages disappear, kept in memory alone.
+    fn add_pasted(&mut self, name: String, png: Vec<u8>) {
+        if self.files.len() >= net::MAX_FILES {
+            self.toast(crate::tf!("core.max_files", n = net::MAX_FILES));
+            return;
+        }
+        self.files.push(PendingFile {
+            path: PathBuf::from(&name),
+            size: png.len() as u64,
+            name,
+            uploaded: None,
+            direct: false,
+            key: None,
+            voice: None,
+            bytes: Some(Arc::new(png)),
+        });
         self.focus_composer = true;
     }
 
@@ -4056,13 +4210,37 @@ impl Core {
     /// big screenshot takes a moment), then on the next message like any
     /// file (`Msg::Pasted`).
     pub fn paste_image(&mut self) {
-        let dir = self.paste_dir.clone();
         let stamp = chrono::Local::now().format("%Y%m%d-%H%M%S");
         let name = format!("{}-{stamp}.png", crate::t!("core.pasted_image"));
         let (tx, ctx) = (self.tx.clone(), self.ctx.clone());
         self.pasting += 1;
         self.rt.spawn_blocking(move || {
-            let _ = tx.send(Msg::Pasted(crate::clip::save_image(&dir, &name)));
+            let png = crate::clip::image_png().map(|png| (name, png));
+            let _ = tx.send(Msg::PastedMemory(png));
+            ctx.request_repaint();
+        });
+    }
+
+    /// A picture pasted (or, for the tests, as if): where messages
+    /// disappear it stays in memory, nothing of it on disk; elsewhere it is
+    /// written where pasted pictures wait (clip.rs), so a send that goes
+    /// directly can serve it.
+    pub fn pasted(&mut self, name: String, png: Vec<u8>) {
+        if self.view.channel().is_some_and(|c| self.ttl_of(c) > 0) {
+            self.add_pasted(name, png);
+            return;
+        }
+        let path = crate::clip::place_for(&self.paste_dir, &name);
+        let (tx, ctx) = (self.tx.clone(), self.ctx.clone());
+        self.pasting += 1;
+        self.rt.spawn_blocking(move || {
+            let saved = path
+                .parent()
+                .map_or(Ok(()), std::fs::create_dir_all)
+                .and_then(|()| std::fs::write(&path, &png))
+                .map(|()| path)
+                .map_err(|e| e.to_string());
+            let _ = tx.send(Msg::Pasted(saved));
             ctx.request_repaint();
         });
     }
@@ -4101,12 +4279,15 @@ impl Core {
             return;
         }
         let images = self.images.clone();
+        let private = self.timed_file(&a.url);
         self.spawn(async move {
             let result = match images.bytes(&a.url).await {
-                Ok(bytes) => tokio::task::spawn_blocking(move || crate::clip::put_image(&bytes))
-                    .await
-                    .map_err(|e| e.to_string())
-                    .and_then(|r| r),
+                Ok(bytes) => {
+                    tokio::task::spawn_blocking(move || crate::clip::put_image(&bytes, private))
+                        .await
+                        .map_err(|e| e.to_string())
+                        .and_then(|r| r)
+                }
                 Err(e) => Err(e),
             };
             Msg::Copied { url: a.url, result }
@@ -4127,8 +4308,11 @@ impl Core {
         }
         let mut files = std::mem::take(&mut self.files);
         // "Enviar direto" goes for all of them; one prepared the other way
-        // in a send that failed is made again.
-        let direct = std::mem::take(&mut self.direct_send);
+        // in a send that failed is made again. Never where messages
+        // disappear (ui/chat.rs hides it there).
+        let direct = std::mem::take(&mut self.direct_send)
+            && self.ttl_of(cid) == 0
+            && files.iter().all(|f| f.bytes.is_none());
         for f in &mut files {
             if f.direct != direct {
                 f.direct = direct;
@@ -4178,10 +4362,11 @@ impl Core {
     ) -> Outgoing {
         let send = self.next_send;
         self.next_send += 1;
+        let timed = self.ttl_of(cid) > 0;
         Outgoing {
             send,
             cid,
-            quote: replying.map(Core::quote_of),
+            quote: replying.map(|m| Core::quote_of(m, timed)),
             nonce: new_nonce(send),
             content,
             sticker,
@@ -4208,6 +4393,7 @@ impl Core {
             sticker: out.sticker.clone(),
             created: chrono::Utc::now().timestamp_millis(),
             reply: replying.map(|r| ReplyRef {
+                id: r.id,
                 author_id: r.author_id(),
                 voice: r.voice().map(|v| v.ms),
                 author: r.author,
@@ -4297,6 +4483,11 @@ impl Core {
     /// An emoji picked goes first among the recent ones.
     pub fn used_emoji(&mut self, emoji: &str) {
         self.emoji_pairs = None;
+        // What was said where messages disappear leaves no trace in
+        // prefs.json either.
+        if self.view.channel().is_some_and(|c| self.ttl_of(c) > 0) {
+            return;
+        }
         let recent = &mut self.prefs.emoji_recent;
         recent.retain(|e| e != emoji);
         recent.insert(0, emoji.to_owned());
@@ -4413,6 +4604,10 @@ impl Core {
                             .await
                             .map(|a| (a, None))
                             .map_err(net::ApiError::msg)
+                    } else if let Some(bytes) = &f.bytes {
+                        api.upload_sealed_bytes(&f.name, bytes.clone(), &progress)
+                            .await
+                            .map(|(a, k)| (a, Some(k)))
                     } else {
                         api.upload_sealed(&f.path, &progress)
                             .await
@@ -4566,6 +4761,21 @@ impl Core {
         if let Some(me) = self.me.as_ref().map(|u| u.id) {
             self.voice.join(cid, me);
         }
+    }
+
+    /// The people of the call I am in changed: the call follows them.
+    fn call_people(&mut self, users: &[VoiceUser]) {
+        let Some(me) = self.me.as_ref().map(|m| m.id) else {
+            return;
+        };
+        self.voice.sync(users, me);
+        // The window over my shared screen names who draws
+        // (ink/overlay.rs), from its own thread.
+        let names: Vec<(i64, String)> = users
+            .iter()
+            .map(|u| (u.user_id, self.user(u.user_id).name().to_owned()))
+            .collect();
+        self.voice.ink().set_names(names);
     }
 
     pub fn toggle_mute(&mut self) {

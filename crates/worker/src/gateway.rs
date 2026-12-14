@@ -71,7 +71,8 @@ pub fn upgrade(st: &State, _req: &Request) -> Result<Response> {
 }
 
 /// Runs one gateway message; a failure becomes an ERROR event. Returns when
-/// the object should wake up (someone joined a call: `next_wake`).
+/// the object should wake up (someone joined a call: `next_wake`; a
+/// message that disappears was sent: `State::next_expiry`).
 pub fn message(st: &mut State, ws: &WebSocket, raw: &[u8]) -> Option<i64> {
     // Noted first: a connection talking right now is never taken for one
     // gone silent.
@@ -92,10 +93,22 @@ pub fn message(st: &mut State, ws: &WebSocket, raw: &[u8]) -> Option<i64> {
         return None;
     };
     let joining = str(m.get("op")) == "voice_join";
+    let sent = str(m.get("op")) == "message";
     if let Err(ApiError { msg, .. }) = dispatch(st, ws, &me, &m) {
-        let _ = ws.send_with_str(event("ERROR", &json!({ "message": msg })));
+        // A call turned down says which: the app went in on its side
+        // already, and leaves it.
+        let d = if joining {
+            json!({ "message": msg, "op": "voice_join", "channelId": m.get("channelId") })
+        } else {
+            json!({ "message": msg })
+        };
+        let _ = ws.send_with_str(event("ERROR", &d));
     }
-    if joining { next_wake(st) } else { None }
+    // A message that disappears: the object wakes up when it goes
+    // (State::expire_due).
+    let voice = if joining { next_wake(st) } else { None };
+    let expiry = if sent { st.next_expiry() } else { None };
+    [voice, expiry].into_iter().flatten().min()
 }
 
 /// Closes connections that never said who they are. Called whenever the
@@ -237,11 +250,19 @@ fn dispatch(st: &mut State, ws: &WebSocket, me: &Sock, m: &Map<String, Value>) -
         }
         "voice_join" => {
             let a = st.access(uid, to_int(m.get("channelId"))?)?;
-            if a.c.str("type") != "voice" {
-                return fail(400, "Esse não é um canal de voz");
-            }
-            if a.perms & P_CONNECT == 0 {
-                return fail(403, "Você não pode entrar neste canal de voz");
+            match a.c.str("type") {
+                "voice" if a.perms & P_CONNECT == 0 => {
+                    return fail(403, "Você não pode entrar neste canal de voz");
+                }
+                "voice" => {}
+                // The call of a direct conversation: either of the two
+                // starts it or answers it, unless one blocked the other.
+                "dm" => {
+                    if st.blocked_between(uid, st.dm_peer(a.c.int("id"), uid)?)? {
+                        return fail(403, "Você não pode ligar para essa pessoa");
+                    }
+                }
+                _ => return fail(400, "Esse não é um canal de voz"),
             }
             let new_cid = a.c.int("id");
             // A voice session the user had before: another device the user
@@ -311,6 +332,18 @@ fn dispatch(st: &mut State, ws: &WebSocket, me: &Sock, m: &Map<String, Value>) -
                 .get("SELECT * FROM channels WHERE id = ?", params![cid])?
                 .unwrap_or_default();
             st.emit_voice(&ch)?;
+        }
+        // Called in a direct conversation, and said no: the caller's app
+        // hangs up, and this person's other PCs stop ringing.
+        "voice_decline" => {
+            if !st.hit(&format!("decline:{uid}"), 30, 60_000) {
+                return Ok(());
+            }
+            let a = st.access(uid, to_int(m.get("channelId"))?)?;
+            if a.c.str("type") == "dm" {
+                let d = json!({ "channelId": a.c.val("id"), "userId": uid });
+                st.emit_channel(&a.c, "CALL_DECLINED", &d, 0)?;
+            }
         }
         "voice_leave" => {
             if st.voice_conn_of(uid).is_some_and(|s| s.id == me.id) {

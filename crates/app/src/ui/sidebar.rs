@@ -12,8 +12,8 @@ use crate::core::{Core, Modal, Pop, PopKind, View};
 use crate::icons::{self, Icon};
 use crate::model::*;
 use crate::sounds::Cue;
-use crate::t;
 use crate::theme::{self, *};
+use crate::{t, tf};
 
 // ---------------------------------------------------------------- the rail
 
@@ -246,7 +246,7 @@ pub fn sidebar(ui: &mut Ui, core: &mut Core, acts: &mut Acts) {
                 .inner_margin(Margin::symmetric(12, 10)),
         )
         .show(ui, |ui| user_panel(ui, core, acts));
-    if core.voice_location().is_some() {
+    if core.in_call() {
         Panel::bottom("voice-panel")
             .resizable(false)
             .show_separator_line(false)
@@ -796,11 +796,21 @@ pub fn voice_buttons(ui: &mut Ui, core: &Core, acts: &mut Acts, side: f32, which
 }
 
 fn voice_panel(ui: &mut Ui, core: &mut Core, acts: &mut Acts) {
-    let Some((s, c)) = core.voice_location() else {
+    // A server's voice channel, or a direct conversation (ui/call.rs).
+    let (place, view) = if let Some((s, c)) = core.voice_location() {
+        let view = View::Server {
+            server: s.id,
+            channel: Some(c.id),
+        };
+        (format!("{} · {}", c.label(), s.name), view)
+    } else if let Some(d) = core.my_call_dm() {
+        let view = View::Home {
+            channel: Some(d.id),
+        };
+        (tf!("call.with", name = d.user.name()), view)
+    } else {
         return;
     };
-    let (sid, cid) = (s.id, c.id);
-    let place = format!("{} · {}", c.label(), s.name);
     let top = ui.max_rect().top() - 10.0;
     ui.painter().hline(
         ui.max_rect().x_range().expand(12.0),
@@ -820,12 +830,7 @@ fn voice_panel(ui: &mut Ui, core: &mut Core, acts: &mut Acts) {
         .interact(Sense::click())
         .on_hover_cursor(CursorIcon::PointingHand);
     if resp.clicked() {
-        acts.later(move |c| {
-            c.go_to(View::Server {
-                server: sid,
-                channel: Some(cid),
-            })
-        });
+        acts.later(move |c| c.go_to(view));
     }
 }
 
@@ -834,7 +839,7 @@ fn voice_panel(ui: &mut Ui, core: &mut Core, acts: &mut Acts) {
 /// view).
 fn user_panel(ui: &mut Ui, core: &mut Core, acts: &mut Acts) {
     let Some(me) = core.me.clone() else { return };
-    let in_call = core.voice_location().is_some();
+    let in_call = core.in_call();
     const SIDE: f32 = 32.0;
     let buttons = if in_call { 1 + SOUND_BUTTONS.len() } else { 1 };
     let room = buttons as f32 * SIDE + (buttons - 1) as f32 * 2.0 + 10.0;
