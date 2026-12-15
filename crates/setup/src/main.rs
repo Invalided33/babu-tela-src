@@ -167,6 +167,7 @@ fn install(dir: &Path, desktop: bool, open: Open, progress: &Shared) -> Result<(
         .sum::<u64>();
     sys::register(dir, VERSION, (size / 1024) as u32)
         .map_err(|e| format!("Não deu para registrar o app no Windows: {e}"))?;
+    sys::icons_changed();
     set(1000, "Pronto");
     Ok(())
 }

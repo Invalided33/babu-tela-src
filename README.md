@@ -41,7 +41,7 @@ Execute os comandos na raiz do repositório. `cargo xtask ajuda` mostra as opç�
 | `cargo xtask chamada` | Abre de duas a seis cópias do app e verifica a chamada em um banco de teste remoto. |
 | `cargo xtask direto` | Transfere um arquivo entre dois apps e verifica o resultado depois de pausar e retomar. |
 | `cargo xtask medir [cenários...]` | Mede um ou mais cenários com um banco de teste remoto e grava o resultado em `build/medidas/`. |
-| `cargo xtask icones` | Regenera os SVGs em `crates/app/assets/icons/`. |
+| `cargo xtask icones` | Regenera os SVGs em `crates/app/assets/icons/` e, a partir de `build/icon.svg`, o ícone do app: `build/appicon.png` (janela, notificações e página de download), `build/appicon-16.png` (bandeja e barra de título a 100%, redesenhado à mão para 16 px) e `build/windows/icon.ico` (o .exe e o instalador). |
 | `cargo xtask modelo [--atualizar]` | Compara a revisão do DPDFNet com a da Ceva. A opção atualiza o modelo local e o NOTICE depois de verificar o hash, a conversão e os testes. |
 | `cargo xtask chave` | Cria a chave de assinatura local, se necessário, e exibe a parte pública. |
 | `cargo xtask assinar VERSÃO SHA256` | Gera uma assinatura adicional para o instalador conferido pelo assinante. |

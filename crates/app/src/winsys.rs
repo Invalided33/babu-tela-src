@@ -509,6 +509,15 @@ pub fn is_visible(hwnd: isize) -> bool {
     !hwnd.is_null() && unsafe { IsWindowVisible(hwnd) != 0 }
 }
 
+/// The size Windows draws small icons at, the tray's among them: 16 px at
+/// 100 %, 20 at 125 %, 24 at 150 % (of the main screen, as the app started).
+pub fn small_icon_size() -> usize {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_CXSMICON};
+    // SAFETY: a read-only query.
+    let n = unsafe { GetSystemMetrics(SM_CXSMICON) };
+    usize::try_from(n).map_or(16, |n| n.clamp(16, 64))
+}
+
 /// Whether the window can be seen: shown, and not minimized.
 pub fn on_screen(hwnd: isize) -> bool {
     let hwnd = hwnd as HWND;

@@ -1,5 +1,6 @@
 //! `cargo xtask icones`: writes crates/app/assets/icons/*.svg, the strokes
-//! the interface draws its icons from.
+//! the interface draws its icons from, and the app's own icon from
+//! build/icon.svg (app_icon.rs).
 //!
 //! The files come out with a white stroke: the app paints each icon in the
 //! colour it wants by multiplying the image (egui::Image::tint), and
@@ -353,7 +354,7 @@ pub fn run(args: &[String]) -> Result {
         ICONS.len() + WINDOW_ICONS.len(),
         out.display()
     );
-    Ok(())
+    crate::app_icon::render()
 }
 
 #[cfg(test)]

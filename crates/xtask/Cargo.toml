@@ -22,6 +22,8 @@ hmac.workspace = true
 # The stickers of the fake GIPHY that `cargo xtask medir figurinhas` runs.
 image.workspace = true
 reqwest.workspace = true
+# Draws the app's icon from build/icon.svg (`cargo xtask icones`).
+resvg.workspace = true
 # Signs the updates (`cargo xtask chave`, `publicar`): Ed25519.
 ring.workspace = true
 # The version's entry in the public record, as the Worker writes it.

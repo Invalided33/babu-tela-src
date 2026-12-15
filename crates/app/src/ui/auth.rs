@@ -63,7 +63,7 @@ fn card<R>(ui: &mut Ui, id: &str, add: impl FnOnce(&mut Ui) -> R) -> R {
 }
 
 fn logo(ui: &mut Ui, centred: bool) {
-    let Some(icon) = super::app_icon(ui) else {
+    let Some(icon) = super::app_icon(ui, 56.0) else {
         return;
     };
     let image = egui::Image::from_texture(egui::load::SizedTexture::from_handle(&icon))

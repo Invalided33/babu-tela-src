@@ -1,6 +1,7 @@
 //! `cargo xtask <comando>`: the project's tooling, in Rust like the rest of
 //! it. The alias lives in .cargo/config.toml.
 
+mod app_icon;
 mod call;
 mod cf;
 mod direto;
@@ -89,7 +90,9 @@ Uso: cargo xtask <comando>
                             e guarda os números em build/medidas/. Aceita um
                             ou mais cenários. captura e qualidades precisam
                             ser pedidos pelo nome
-  icones                    redesenha crates/app/assets/icons/*.svg
+  icones                    redesenha crates/app/assets/icons/*.svg e, de
+                            build/icon.svg, o ícone do app
+                            (build/appicon.png e build/windows/icon.ico)
 
 As chaves da Cloudflare ficam em build/cloudflare.json (veja o README).
 ";

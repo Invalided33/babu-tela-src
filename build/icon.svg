@@ -1,19 +1,116 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512">
   <defs>
-    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
-      <stop offset="0" stop-color="#211f4d"/>
-      <stop offset="1" stop-color="#100f2c"/>
+    <linearGradient id="plate" x1="0" y1="0" x2="512" y2="512" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#2b2864"/>
+      <stop offset="1" stop-color="#121130"/>
     </linearGradient>
-    <linearGradient id="line" x1="0" y1="0" x2="1" y2="1">
+    <radialGradient id="glow" cx="256" cy="200" r="220" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#8c95ff" stop-opacity=".36"/>
+      <stop offset="1" stop-color="#8c95ff" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="fur" cx="256" cy="210" r="215" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#d2c196"/>
+      <stop offset=".55" stop-color="#ac9a72"/>
+      <stop offset="1" stop-color="#7b6a49"/>
+    </radialGradient>
+    <linearGradient id="face" x1="0" y1="132" x2="0" y2="322" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#5a4952"/>
+      <stop offset="1" stop-color="#43363d"/>
+    </linearGradient>
+    <linearGradient id="snout" x1="0" y1="188" x2="0" y2="292" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#7a6770" stop-opacity="0"/>
+      <stop offset="1" stop-color="#7a6770"/>
+    </linearGradient>
+    <radialGradient id="iris" cx=".45" cy=".4" r=".6">
+      <stop offset="0" stop-color="#ffd681"/>
+      <stop offset="1" stop-color="#e3911f"/>
+    </radialGradient>
+    <linearGradient id="finger" x1="0" y1="306" x2="0" y2="358" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#c4b388"/>
+      <stop offset="1" stop-color="#8f7d56"/>
+    </linearGradient>
+    <linearGradient id="rim" x1="84" y1="326" x2="428" y2="462" gradientUnits="userSpaceOnUse">
       <stop offset="0" stop-color="#a6b0ff"/>
       <stop offset="1" stop-color="#5a66ee"/>
     </linearGradient>
+    <linearGradient id="display" x1="0" y1="346" x2="0" y2="444" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#2b2973"/>
+      <stop offset="1" stop-color="#1c1b4a"/>
+    </linearGradient>
+    <radialGradient id="shade" cx=".5" cy=".5" r=".5">
+      <stop offset="0" stop-color="#05040f" stop-opacity=".55"/>
+      <stop offset="1" stop-color="#05040f" stop-opacity="0"/>
+    </radialGradient>
   </defs>
-  <rect width="512" height="512" rx="116" fill="url(#bg)"/>
+
+  <rect width="512" height="512" rx="116" fill="url(#plate)"/>
   <rect x="3" y="3" width="506" height="506" rx="113" fill="none" stroke="#ffffff" stroke-opacity=".06" stroke-width="6"/>
-  <rect x="98" y="120" width="316" height="222" rx="32" fill="none" stroke="url(#line)" stroke-width="30"/>
-  <rect x="150" y="184" width="108" height="44" rx="10" fill="#fbfbff"/>
-  <rect x="282" y="184" width="86" height="44" rx="10" fill="#5763ee"/>
-  <rect x="241" y="356" width="30" height="30" fill="url(#line)"/>
-  <rect x="172" y="378" width="168" height="28" rx="14" fill="url(#line)"/>
+  <circle cx="256" cy="200" r="220" fill="url(#glow)"/>
+
+  <g transform="translate(0 -10)">
+    <!-- The head, parted in the middle, its whiskers sweeping out at the
+         cheeks. -->
+    <path fill="url(#fur)" d="M256 76 C270 66 304 66 330 76 C362 90 382 112 390 140 C394 154 396 168 396 182 C414 186 430 196 440 212 C426 214 416 216 406 218 C424 228 438 244 444 264 C430 262 418 262 406 264 C420 278 428 294 428 312 C418 308 410 308 402 310 L400 348 L112 348 L110 310 C102 308 94 308 84 312 C84 294 92 278 106 264 C94 262 82 262 68 264 C74 244 88 228 106 218 C96 216 86 214 72 212 C82 196 98 186 116 182 C116 168 118 154 122 140 C130 112 150 90 182 76 C208 66 242 66 256 76 Z"/>
+    <g fill="#7a6947" fill-opacity=".5">
+      <path d="M256 80 C246 92 232 100 214 104 C228 96 240 88 256 80 Z"/>
+      <path d="M256 80 C266 92 280 100 298 104 C284 96 272 88 256 80 Z"/>
+      <path d="M206 88 C184 100 168 118 160 142 C172 120 186 104 206 88 Z"/>
+      <path d="M306 88 C328 100 344 118 352 142 C340 120 326 104 306 88 Z"/>
+      <path d="M160 226 C136 228 114 234 96 246 C116 238 136 232 160 226 Z"/>
+      <path d="M352 226 C376 228 398 234 416 246 C396 238 376 232 352 226 Z"/>
+      <path d="M156 268 C138 274 124 284 114 298 C128 286 140 278 156 268 Z"/>
+      <path d="M356 268 C374 274 388 284 398 298 C384 286 372 278 356 268 Z"/>
+    </g>
+
+    <!-- The face: the brow, the eyes under it, and the long snout. -->
+    <path fill="url(#face)" d="M186 172 C192 152 204 142 220 142 C236 142 248 148 256 156 C264 148 276 142 292 142 C308 142 320 152 326 172 C338 188 336 206 322 216 C312 226 310 242 314 258 C320 278 324 302 308 318 C292 332 220 332 204 318 C188 302 192 278 198 258 C202 242 200 226 190 216 C176 206 174 188 186 172 Z"/>
+    <path fill="#6c5a63" d="M190 174 C196 158 206 150 220 150 C236 150 248 156 256 162 C264 156 276 150 292 150 C306 150 316 158 322 174 C312 166 302 162 292 162 C278 162 266 166 256 172 C246 166 234 162 220 162 C210 162 200 166 190 174 Z"/>
+    <path fill="url(#snout)" d="M248 196 C252 190 260 190 264 196 C272 220 298 254 298 280 C298 300 214 300 214 280 C214 254 240 220 248 196 Z"/>
+
+    <ellipse cx="226" cy="190" rx="15" ry="16" fill="url(#iris)"/>
+    <ellipse cx="286" cy="190" rx="15" ry="16" fill="url(#iris)"/>
+    <circle cx="227" cy="191" r="8" fill="#1a1214"/>
+    <circle cx="285" cy="191" r="8" fill="#1a1214"/>
+    <circle cx="231" cy="185" r="4.2" fill="#ffffff"/>
+    <circle cx="289" cy="185" r="4.2" fill="#ffffff"/>
+    <circle cx="222" cy="196" r="1.8" fill="#ffffff" fill-opacity=".7"/>
+    <circle cx="280" cy="196" r="1.8" fill="#ffffff" fill-opacity=".7"/>
+
+    <path fill="#221a1e" d="M226 288 C226 280 240 278 256 278 C272 278 286 280 286 288 C286 298 270 304 256 304 C242 304 226 298 226 288 Z"/>
+    <ellipse cx="243" cy="292" rx="7" ry="4.5" transform="rotate(-30 243 292)" fill="#0d090a"/>
+    <ellipse cx="269" cy="292" rx="7" ry="4.5" transform="rotate(30 269 292)" fill="#0d090a"/>
+    <path fill="none" stroke="#8a7880" stroke-opacity=".7" stroke-width="3" stroke-linecap="round" d="M244 283 C250 281 262 281 268 283"/>
+    <path fill="none" stroke="#1d1619" stroke-width="4.5" stroke-linecap="round" d="M226 310 C236 322 276 322 286 310"/>
+    <path fill="none" stroke="#1d1619" stroke-width="3.5" stroke-linecap="round" d="M222 306 L227 311 M290 306 L285 311"/>
+  </g>
+
+  <!-- The screen it holds. -->
+  <rect x="84" y="326" width="344" height="136" rx="30" fill="#17163d" stroke="url(#rim)" stroke-width="12"/>
+  <rect x="102" y="346" width="308" height="98" rx="16" fill="url(#display)"/>
+  <rect x="124" y="368" width="132" height="26" rx="13" fill="#eef0ff"/>
+  <rect x="256" y="404" width="132" height="24" rx="12" fill="#5b67f0"/>
+
+  <!-- Its fingers over the top of the screen, and their shadow on it. -->
+  <ellipse cx="148" cy="352" rx="60" ry="14" fill="url(#shade)"/>
+  <ellipse cx="364" cy="352" rx="60" ry="14" fill="url(#shade)"/>
+  <g fill="url(#finger)" stroke="#5b4d35" stroke-width="2.5">
+    <rect x="98" y="312" width="27" height="40" rx="13.5"/>
+    <rect x="122" y="306" width="27" height="52" rx="13.5"/>
+    <rect x="146" y="306" width="27" height="52" rx="13.5"/>
+    <rect x="170" y="310" width="27" height="44" rx="13.5"/>
+    <rect x="387" y="312" width="27" height="40" rx="13.5"/>
+    <rect x="363" y="306" width="27" height="52" rx="13.5"/>
+    <rect x="339" y="306" width="27" height="52" rx="13.5"/>
+    <rect x="315" y="310" width="27" height="44" rx="13.5"/>
+  </g>
+  <g fill="#e6d8b0" fill-opacity=".55">
+    <ellipse cx="111.5" cy="322" rx="7" ry="4"/>
+    <ellipse cx="135.5" cy="316" rx="7" ry="4"/>
+    <ellipse cx="159.5" cy="316" rx="7" ry="4"/>
+    <ellipse cx="183.5" cy="320" rx="7" ry="4"/>
+    <ellipse cx="400.5" cy="322" rx="7" ry="4"/>
+    <ellipse cx="376.5" cy="316" rx="7" ry="4"/>
+    <ellipse cx="352.5" cy="316" rx="7" ry="4"/>
+    <ellipse cx="328.5" cy="320" rx="7" ry="4"/>
+  </g>
 </svg>

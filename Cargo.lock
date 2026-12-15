@@ -11661,6 +11661,7 @@ dependencies = [
  "hmac 0.13.0",
  "image",
  "reqwest",
+ "resvg 0.48.1",
  "ring",
  "rustls",
  "serde",

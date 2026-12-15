@@ -259,14 +259,20 @@ pub fn header(ui: &mut Ui, id: &str, add: impl FnOnce(&mut Ui)) {
 
 // ---------------------------------------------------------------- the window
 
-/// The app icon as a texture, for the title bar and the sign-in card.
-pub fn app_icon(ui: &Ui) -> Option<TextureHandle> {
-    let id = Id::unique("babutela-app-icon");
+/// The app icon as a texture `side` points wide, for the title bar and the
+/// sign-in card: made here at the pixels it takes (at 16, the one redrawn
+/// for that size). The GPU keeps no smaller copies of a texture, so it
+/// would draw the 512 px picture from a few of its pixels, with jagged
+/// edges.
+pub fn app_icon(ui: &Ui, side: f32) -> Option<TextureHandle> {
+    let (_, w, _) = crate::tray::APP_RGBA.as_ref()?;
+    let px = ((side * ui.ctx().pixels_per_point()).round() as usize).clamp(1, *w);
+    let id = Id::unique(("babutela-app-icon", px));
     if let Some(t) = ui.ctx().data(|d| d.get_temp::<TextureHandle>(id)) {
         return Some(t);
     }
-    let (rgba, w, h) = crate::tray::APP_RGBA.as_ref()?;
-    let img = egui::ColorImage::from_rgba_unmultiplied([*w, *h], rgba);
+    let small = crate::tray::icon_rgba(px, false);
+    let img = egui::ColorImage::from_rgba_unmultiplied([px, px], &small);
     let t = ui
         .ctx()
         .load_texture("app-icon", img, TextureOptions::LINEAR);
@@ -294,7 +300,7 @@ fn titlebar(ui: &mut Ui, core: &mut Core, acts: &mut Acts) {
             }
             // The brand at the left.
             let mut x = full.left() + 12.0;
-            if let Some(icon) = app_icon(ui) {
+            if let Some(icon) = app_icon(ui, 16.0) {
                 let r = Rect::from_min_size(pos2(x, full.center().y - 8.0), Vec2::splat(16.0));
                 egui::Image::from_texture(egui::load::SizedTexture::from_handle(&icon))
                     .paint_at(ui, r);

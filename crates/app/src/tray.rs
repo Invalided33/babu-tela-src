@@ -1,5 +1,6 @@
-//! The tray icon is the app icon scaled down; with unread mentions or direct
-//! messages it gets a red dot, like the earlier versions had.
+//! The tray icon is the app icon at the size Windows draws it; with unread
+//! mentions or direct messages it gets a red dot, like the earlier versions
+//! had.
 //!
 //! The icon lives on the thread that owns the window (it is not `Send`), and
 //! its menu and clicks are delivered there too.
@@ -15,7 +16,13 @@ use crate::core::TrayAction;
 
 pub const APP_ICON: &[u8] = include_bytes!("../../../build/appicon.png");
 
-const SIZE: usize = 32;
+/// The icon redrawn by hand for 16 px (xtask app_icon.rs): the drawing
+/// shrunk that far loses its eyes and fingers.
+const APP_ICON_16: &[u8] = include_bytes!("../../../build/appicon-16.png");
+
+/// The tray's icon is the size Windows draws it at (16 px at 100 %, 24 at
+/// 150 %), so Windows does not shrink it.
+static SIZE: LazyLock<usize> = LazyLock::new(crate::winsys::small_icon_size);
 
 thread_local! {
     static TRAY: RefCell<Option<TrayIcon>> = const { RefCell::new(None) };
@@ -28,16 +35,32 @@ pub static APP_RGBA: LazyLock<Option<(Vec<u8>, usize, usize)>> = LazyLock::new(|
     Some((img.into_raw(), w, h))
 });
 
-static ICONS: LazyLock<[Vec<u8>; 2]> = LazyLock::new(|| {
-    let draw = |badge| match &*APP_RGBA {
-        Some((rgba, w, h)) => scaled_icon(rgba, *w, *h, SIZE, badge),
-        None => vec![0; SIZE * SIZE * 4],
-    };
-    [draw(false), draw(true)]
+static SMALL_RGBA: LazyLock<Option<Vec<u8>>> = LazyLock::new(|| {
+    let img = image::load_from_memory(APP_ICON_16).ok()?.into_rgba8();
+    (img.dimensions() == (16, 16)).then(|| img.into_raw())
 });
 
+/// The app icon `size` pixels square, as RGBA, with the unread dot if
+/// `badge`: at 16 px the one redrawn for that size, otherwise the drawing
+/// shrunk to it.
+pub fn icon_rgba(size: usize, badge: bool) -> Vec<u8> {
+    if size == 16
+        && let Some(rgba) = &*SMALL_RGBA
+    {
+        return scaled_icon(rgba, 16, 16, 16, badge);
+    }
+    match &*APP_RGBA {
+        Some((rgba, w, h)) => scaled_icon(rgba, *w, *h, size, badge),
+        None => vec![0; size * size * 4],
+    }
+}
+
+static ICONS: LazyLock<[Vec<u8>; 2]> =
+    LazyLock::new(|| [icon_rgba(*SIZE, false), icon_rgba(*SIZE, true)]);
+
 fn icon(badge: bool) -> Option<Icon> {
-    Icon::from_rgba(ICONS[usize::from(badge)].clone(), SIZE as u32, SIZE as u32).ok()
+    let side = *SIZE as u32;
+    Icon::from_rgba(ICONS[usize::from(badge)].clone(), side, side).ok()
 }
 
 /// Puts the icon in the tray. `on` receives the menu choices and clicks.
@@ -189,15 +212,17 @@ mod tests {
     #[test]
     fn icons_have_a_dot_only_with_unread() {
         let [plain, badge] = &*super::ICONS;
-        assert_eq!(plain.len(), 32 * 32 * 4);
+        let n = *super::SIZE;
+        assert_eq!(plain.len(), n * n * 4);
         assert!(
             plain.chunks(4).any(|p| p[3] > 0),
             "o ícone não devia ser transparente"
         );
         // The dot sits at the lower right.
-        let at = |img: &Vec<u8>, x: usize, y: usize| img[(y * 32 + x) * 4..][..4].to_vec();
-        assert_eq!(at(badge, 24, 24), vec![0xf2, 0x5f, 0x7a, 255]);
-        assert_ne!(at(plain, 24, 24), at(badge, 24, 24));
+        let at = |img: &Vec<u8>, x: usize, y: usize| img[(y * n + x) * 4..][..4].to_vec();
+        let (x, y) = (n * 3 / 4, n * 3 / 4);
+        assert_eq!(at(badge, x, y), vec![0xf2, 0x5f, 0x7a, 255]);
+        assert_ne!(at(plain, x, y), at(badge, x, y));
     }
 
     #[test]
