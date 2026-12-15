@@ -834,6 +834,7 @@ name = "babutela-denoise"
 version = "0.14.10"
 dependencies = [
  "realfft",
+ "tract-core",
  "tract-onnx",
 ]
 
@@ -10075,8 +10076,6 @@ dependencies = [
 [[package]]
 name = "tract-core"
 version = "0.23.9"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "bb76580817f14ceb9f054d3732c1d09575940e88fa5bbfc85c3eae34482bb089"
 dependencies = [
  "anyhow",
  "anymap3",

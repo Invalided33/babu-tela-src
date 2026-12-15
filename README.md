@@ -80,13 +80,15 @@ Mensagens, anexos e sinalização são cifrados no cliente. O servidor recebe me
 | [crates/xtask](crates/xtask/) | Compilação, assinatura, publicação e testes. O modelo da página de download fica em `pagina/index.html`. |
 | [build](build/) | Ícones, configuração do build nativo e relatórios de medição. A configuração privada `build/cloudflare.json` e as saídas de `build/release/` são locais. |
 
-O Worker tem workspace e `Cargo.lock` próprios. Ele gera WebAssembly para publicação e permite rodar seus testes Rust no PC. A raiz substitui quatro dependências pelo código em `vendor/` usando `[patch.crates-io]`. Os manifests de cada cópia descrevem a diferença em relação à versão de origem.
+O Worker tem workspace e `Cargo.lock` próprios. Ele gera WebAssembly para publicação e permite rodar seus testes Rust no PC. A raiz substitui seis dependências pelo código em `vendor/` usando `[patch.crates-io]`. Os manifests de cada cópia descrevem a diferença em relação à versão de origem.
 
 | Dependência local | Motivo |
 | --- | --- |
 | [rtc](vendor/rtc/Cargo.toml) e [rtc-dtls](vendor/rtc-dtls/Cargo.toml) | Preservam a primeira mensagem do canal de dados e incorporam ao DTLS o segredo extra negociado pelos clientes. [Correção do canal no projeto de origem](https://github.com/webrtc-rs/rtc/pull/292) |
+| [rtc-sctp](vendor/rtc-sctp/Cargo.toml) | Usa BBR no envio dos arquivos diretos e informa o estado do envio do SCTP no getStats. |
 | [saturating-time](vendor/saturating-time/Cargo.toml) | Encerra a busca pelo menor instante representável quando o passo é inferior à resolução do relógio do Windows. |
 | [tor-dirclient](vendor/tor-dirclient/Cargo.toml) | Aplica o prazo de dez segundos à inatividade da conexão durante o download do diretório Tor, permitindo transferências lentas que continuam progredindo. |
+| [tract-core](vendor/tract-core/Cargo.toml) | Calcula o produto das GRUs da rede de supressão de ruído com o estado anterior direto nas linhas dos pesos, com std::simd, sem passar pelo despacho de multiplicação de matrizes a cada passo. [Proposta no projeto de origem](https://github.com/sonos/tract/pull/3889) |
 
 ## Idiomas
 

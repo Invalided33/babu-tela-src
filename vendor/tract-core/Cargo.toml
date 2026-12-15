@@ -1,0 +1,138 @@
+# tract-core 0.23.9 (the core of tract, Sonos' neural network inference,
+# which runs the noise suppression's network in crates/denoise) as published
+# on crates.io (the manifest cargo normalized for it, without its examples,
+# benches and dev-dependencies, which only its own repository builds), with
+# one change the Babu Tela app turns on. The workspace's [patch.crates-io]
+# puts it in place of the published crate. Licensed as the original, MIT OR
+# Apache-2.0 (the texts are in LICENSE-MIT and LICENSE-APACHE).
+#
+# The change, in src/ops/gru_seq.rs, behind a feature of its own,
+# `portable-simd` (std::simd, so a nightly compiler; crates/denoise turns it
+# on): a GRU run over a single sequence takes its recurrent product, a matrix
+# by a vector on every step, straight on the rows of R, eight rows at a time
+# in std::simd, with AVX2 and FMA when the processor has them. Without it,
+# every step packs the state and goes through tract's matmul dispatch, which
+# costs more than the product itself. The network's eight GRUs (64 wide, 44
+# steps every 10 ms) went from some 1.0 to 0.6 µs a step, and the whole
+# network from 2.24 to 2.10 ms per 10 ms of a call (the p50 of voz.ruido,
+# five runs of `cargo xtask medir voz` each; the p95 from 2.46 to 2.28 ms);
+# what it gives differs from the published crate's by rounding alone
+# (-136 dB). Offered upstream as https://github.com/sonos/tract/pull/3889;
+# this goes once a release of tract has the same.
+
+[package]
+edition = "2024"
+rust-version = "1.91"
+name = "tract-core"
+version = "0.23.9"
+authors = ["Mathieu Poumeyrol <kali@zoy.org>"]
+build = false
+autolib = false
+autobins = false
+autoexamples = false
+autotests = false
+autobenches = false
+description = "Tiny, no-nonsense, self contained, TensorFlow and ONNX inference"
+readme = false
+keywords = [
+    "TensorFlow",
+    "NeuralNetworks",
+]
+categories = ["science"]
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/sonos/tract"
+resolver = "2"
+
+[badges.maintenance]
+status = "actively-developed"
+
+[features]
+complex = [
+    "tract-data/complex",
+    "tract-linalg/complex",
+]
+default = []
+deploy = ["dep:figment2"]
+paranoid_assertions = []
+portable-simd = []
+
+[lib]
+name = "tract_core"
+path = "src/lib.rs"
+
+[dependencies.anyhow]
+version = "1.0.43"
+
+[dependencies.anymap3]
+version = "1.0"
+
+[dependencies.bit-set]
+version = "0.11.0"
+
+[dependencies.derive-new]
+version = "0.7"
+
+[dependencies.downcast-rs]
+version = "2.0"
+
+[dependencies.dyn-clone]
+version = "1.0.4"
+
+[dependencies.erased-serde]
+version = "0.4"
+
+[dependencies.figment2]
+version = "0.11.5"
+features = ["toml"]
+optional = true
+default-features = false
+
+[dependencies.inventory]
+version = "0.3.21"
+
+[dependencies.lazy_static]
+version = "1.5.0"
+
+[dependencies.log]
+version = "0.4.14"
+
+[dependencies.maplit]
+version = "1.0.2"
+
+[dependencies.metrics]
+version = "0.24.6"
+
+[dependencies.ndarray]
+version = "0.17"
+
+[dependencies.num-complex]
+version = "0.4.0"
+
+[dependencies.num-integer]
+version = "0.1.44"
+
+[dependencies.num-traits]
+version = "0.2.14"
+
+[dependencies.pastey]
+version = "0.2"
+
+[dependencies.rustfft]
+version = "6.1"
+features = [
+    "neon",
+    "wasm_simd",
+]
+
+[dependencies.serde]
+version = "1.0.127"
+features = ["derive"]
+
+[dependencies.smallvec]
+version = "1.6.1"
+
+[dependencies.tract-data]
+version = "=0.23.9"
+
+[dependencies.tract-linalg]
+version = "=0.23.9"
