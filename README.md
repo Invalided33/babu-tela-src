@@ -16,7 +16,7 @@ Babu Tela é um aplicativo de comunidades para **Windows 10 e 11 (64 bits)**. Vo
 
 ## O que você precisa
 
-Para **compilar o app** no Windows x64, instale o Rust estável com a toolchain MSVC, o Visual Studio Build Tools com **Desenvolvimento para desktop com C++** e **Ferramentas do CMake para Windows**, e o NASM. O CMake compila a libopus. O NASM monta rotinas dos codecs AV1 e H.264. [Rustup](https://rustup.rs/) · [NASM](https://www.nasm.us/)
+Para **compilar o app** no Windows x64, instale o Rust pelo rustup com a toolchain MSVC, o Visual Studio Build Tools com **Desenvolvimento para desktop com C++** e **Ferramentas do CMake para Windows**, e o NASM. O CMake compila a libopus. O NASM monta rotinas dos codecs AV1 e H.264. O app usa `std::simd`, que só existe no Rust nightly: o `rust-toolchain.toml` fixa a versão, e `rustup install`, na raiz do repositório, a instala com o clippy, o rustfmt e o alvo do Worker. [Rustup](https://rustup.rs/) · [NASM](https://www.nasm.us/)
 
 Na raiz do repositório, use o PowerShell para iniciar o app.
 

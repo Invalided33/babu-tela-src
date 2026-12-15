@@ -191,10 +191,8 @@ pub fn hidden_at_step(steps: &SlideSteps, step: usize) -> Option<HashSet<&str>> 
         .iter()
         .map(String::as_str)
         .collect::<HashSet<_>>();
-    for i in 0..step {
-        for spid in &steps.clicks[i] {
-            hidden.remove(spid.as_str());
-        }
+    for spid in steps.clicks[..step].iter().flatten() {
+        hidden.remove(spid.as_str());
     }
     if hidden.is_empty() {
         None

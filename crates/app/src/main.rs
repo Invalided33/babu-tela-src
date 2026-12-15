@@ -2,6 +2,11 @@
 //! chat server on Cloudflare (crates/worker). No embedded browser: the
 //! interface, the calls and everything around them are Rust.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+// std::simd, on the nightly rust-toolchain.toml fixes (pixels.rs).
+#![feature(portable_simd)]
+// The nightly takes more steps than the stable one to see that wgpu's
+// renderer state may go between threads (voice/interop.rs `RENDER`).
+#![recursion_limit = "256"]
 
 #[cfg(not(windows))]
 compile_error!("O app do Babu Tela é só para Windows.");
@@ -40,6 +45,7 @@ mod music;
 mod net;
 mod notify;
 mod pictures;
+mod pixels;
 mod prefs;
 mod probe;
 mod shell;

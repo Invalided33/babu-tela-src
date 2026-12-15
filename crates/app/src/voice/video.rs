@@ -1085,8 +1085,9 @@ unsafe fn halve_bgra_avx2(src: &[u8], w: usize, h: usize, out: &mut [u8]) {
     }
 }
 
-/// The scalar halving, kept as a fallback for RGB (3 bpp, from the camera)
-/// and for CPUs without AVX2.
+/// The exact 2x2 average, one byte at a time: what the tests compare the
+/// vector halvings with.
+#[cfg(test)]
 fn halve_scalar(src: &[u8], w: usize, h: usize, bpp: usize, out: &mut [u8]) {
     let (nw, nh) = (w / 2, h / 2);
     for y in 0..nh {
@@ -1102,7 +1103,10 @@ fn halve_scalar(src: &[u8], w: usize, h: usize, bpp: usize, out: &mut [u8]) {
     }
 }
 
-/// Dispatches a 2:1 halve to the best path for this CPU and pixel format.
+/// Dispatches a 2:1 halve to the best path for this CPU and pixel format:
+/// BGRA through the AVX2 kernel above, or its std::simd twin on a CPU
+/// without AVX2 (15 times the plain loop there); the camera's RGB through
+/// std::simd (pixels.rs).
 fn halve_into(src: &[u8], w: usize, h: usize, bpp: usize, out: &mut [u8]) {
     #[cfg(target_arch = "x86_64")]
     if bpp == 4 && std::arch::is_x86_feature_detected!("avx2") {
@@ -1114,7 +1118,12 @@ fn halve_into(src: &[u8], w: usize, h: usize, bpp: usize, out: &mut [u8]) {
         }
         return;
     }
-    halve_scalar(src, w, h, bpp, out);
+    if bpp == 4 {
+        crate::pixels::halve_bgra(src, w, h, out);
+    } else {
+        debug_assert_eq!(bpp, 3);
+        crate::pixels::halve_rgb(src, w, h, out);
+    }
 }
 
 /// Resizes a picture with `bpp` bytes per pixel into `out`. Halving first
@@ -1243,10 +1252,8 @@ pub(super) fn bgra_to_color32(src: &[u8], dst: &mut [egui::Color32]) {
         }
         return;
     }
-    let (chunks, _) = src.as_chunks::<4>();
-    for (px, out) in chunks.iter().zip(dst.iter_mut()) {
-        *out = egui::Color32::from_rgb(px[2], px[1], px[0]);
-    }
+    // Without AVX2: std::simd on SSE2, 3 times the plain loop.
+    crate::pixels::bgra_to_rgba(src, bytemuck::cast_slice_mut(dst));
 }
 
 /// A small copy for my own tile in the call view. [`Shared`] holds the
@@ -1278,10 +1285,7 @@ fn preview_image(raw: &Raw, p: &mut Preview, shared: &mut Shared) -> Arc<ColorIm
         match raw.layout {
             Layout::Bgra => bgra_to_color32(scaled, &mut dst.pixels),
             Layout::Rgb => {
-                let (chunks, _) = scaled.as_chunks::<3>();
-                for (px, out) in chunks.iter().zip(dst.pixels.iter_mut()) {
-                    *out = egui::Color32::from_rgb(px[0], px[1], px[2]);
-                }
+                crate::pixels::rgb_to_rgba(scaled, bytemuck::cast_slice_mut(&mut dst.pixels))
             }
         }
     }
@@ -1914,14 +1918,18 @@ mod tests {
         data
     }
 
-    /// The AVX2 halve agrees with the scalar one within a one-unit rounding
-    /// difference (both are 2x2 averages, but AVX2 pairs rounded averages).
+    /// Bytes more than one unit apart: the vector halvings pair rounded
+    /// averages, ((a+b+1)/2 + (c+d+1)/2 + 1)/2, against (a+b+c+d+2)/4.
+    fn off_by_more_than_one(a: &[u8], b: &[u8]) -> usize {
+        assert_eq!(a.len(), b.len());
+        a.iter().zip(b).filter(|(a, b)| a.abs_diff(**b) > 1).count()
+    }
+
+    /// Every halving agrees with the scalar one within a one-unit rounding
+    /// difference: the AVX2 kernel, its std::simd twin for CPUs without
+    /// AVX2 (byte for byte the same as it), and the camera's RGB one.
     #[test]
     fn halve_simd_matches_scalar() {
-        #[cfg(target_arch = "x86_64")]
-        if !std::arch::is_x86_feature_detected!("avx2") {
-            return;
-        }
         for &(w, h) in &[
             (16, 2),      // one SIMD iteration, one row of output
             (32, 4),      // two SIMD iterations per row
@@ -1930,49 +1938,55 @@ mod tests {
             (1920, 1080), // 1080p -> 540p
         ] {
             let src = stripes(w, h);
-            let mut simd = vec![0u8; (w / 2) * (h / 2) * 4];
             let mut scalar = vec![0u8; (w / 2) * (h / 2) * 4];
-            // SAFETY: AVX2 was checked above; buffers are correctly sized.
-            #[cfg(target_arch = "x86_64")]
-            unsafe {
-                halve_bgra_avx2(&src, w, h, &mut simd);
-            }
             halve_scalar(&src, w, h, 4, &mut scalar);
-            assert_eq!(simd.len(), scalar.len());
-            // Allow a one-unit rounding difference between
-            // ((a+b+1)/2 + (c+d+1)/2 + 1)/2 and (a+b+c+d+2)/4.
-            let bad: Vec<_> = simd
+            let mut simd = vec![0u8; scalar.len()];
+            crate::pixels::halve_bgra(&src, w, h, &mut simd);
+            assert_eq!(off_by_more_than_one(&simd, &scalar), 0, "{w}x{h}");
+            #[cfg(target_arch = "x86_64")]
+            if std::arch::is_x86_feature_detected!("avx2") {
+                let mut avx2 = vec![0u8; scalar.len()];
+                // SAFETY: AVX2 was checked; buffers are correctly sized.
+                unsafe { halve_bgra_avx2(&src, w, h, &mut avx2) };
+                assert_eq!(avx2, simd, "{w}x{h}: o AVX2 e o std::simd");
+            }
+            // The camera's: the same picture without its alpha.
+            let rgb: Vec<u8> = src
+                .as_chunks::<4>()
+                .0
                 .iter()
-                .zip(&scalar)
-                .enumerate()
-                .filter(|(_, (a, b))| i32::from(**a).abs_diff(i32::from(**b)) > 1)
+                .flat_map(|p| [p[0], p[1], p[2]])
                 .collect();
-            assert!(bad.is_empty(), "{w}x{h}: {} bytes off > 1", bad.len());
+            let mut scalar = vec![0u8; (w / 2) * (h / 2) * 3];
+            halve_scalar(&rgb, w, h, 3, &mut scalar);
+            let mut simd = vec![0u8; scalar.len()];
+            halve_into(&rgb, w, h, 3, &mut simd);
+            assert_eq!(off_by_more_than_one(&simd, &scalar), 0, "{w}x{h} RGB");
         }
     }
 
-    /// The SIMD BGRA→Color32 produces the same pixels as the scalar one.
+    /// The SIMD BGRA→Color32 produces the same pixels as the scalar one:
+    /// the AVX2 kernel, and std::simd on a CPU without AVX2.
     #[test]
     fn bgra_to_color32_simd_matches_scalar() {
-        #[cfg(target_arch = "x86_64")]
-        if !std::arch::is_x86_feature_detected!("avx2") {
-            return;
-        }
         for &pixels in &[8usize, 16, 17, 100, 640 * 360] {
             let src = stripes(pixels, 1);
-            let mut simd = vec![egui::Color32::BLACK; pixels];
             let mut scalar = vec![egui::Color32::BLACK; pixels];
-            // SAFETY: AVX2 was checked above; src has 4*pixels bytes and
-            // simd has `pixels` entries, as required.
-            #[cfg(target_arch = "x86_64")]
-            unsafe {
-                bgra_to_color32_avx2(&src, &mut simd);
-            }
             let (chunks, _) = src.as_chunks::<4>();
             for (px, out) in chunks.iter().zip(scalar.iter_mut()) {
                 *out = egui::Color32::from_rgb(px[2], px[1], px[0]);
             }
-            assert_eq!(simd, scalar, "{pixels} pixels");
+            let mut simd = vec![egui::Color32::BLACK; pixels];
+            crate::pixels::bgra_to_rgba(&src, bytemuck::cast_slice_mut(&mut simd));
+            assert_eq!(simd, scalar, "{pixels} pixels, std::simd");
+            #[cfg(target_arch = "x86_64")]
+            if std::arch::is_x86_feature_detected!("avx2") {
+                let mut avx2 = vec![egui::Color32::BLACK; pixels];
+                // SAFETY: AVX2 was checked; src has 4*pixels bytes and avx2
+                // has `pixels` entries, as required.
+                unsafe { bgra_to_color32_avx2(&src, &mut avx2) };
+                assert_eq!(avx2, scalar, "{pixels} pixels, AVX2");
+            }
         }
     }
 

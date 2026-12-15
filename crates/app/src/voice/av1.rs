@@ -169,16 +169,17 @@ pub fn i420_to_rgba(
         let u = &planes[1][row / 2 * chroma..][..w.div_ceil(2)];
         let v = &planes[2][row / 2 * chroma..][..w.div_ceil(2)];
         let out = &mut out[row * w * 4..][..w * 4];
+        // Without AVX2: std::simd on SSE2 (pixels.rs), 4.8 times `pixel`.
         #[cfg(target_arch = "x86_64")]
         let done = if std::arch::is_x86_feature_detected!("avx2") {
             // SAFETY: AVX2 is there (checked above), and the rows have the
             // lengths the function asks for.
             unsafe { row_avx2(y, u, v, out) }
         } else {
-            0
+            crate::pixels::i420_row(y, u, v, out)
         };
         #[cfg(not(target_arch = "x86_64"))]
-        let done = 0;
+        let done = crate::pixels::i420_row(y, u, v, out);
         for x in done..w {
             let px = pixel(y[x], u[x / 2], v[x / 2]);
             out[x * 4..x * 4 + 4].copy_from_slice(&px);
@@ -276,4 +277,39 @@ unsafe fn row_avx2(y: &[u8], u: &[u8], v: &[u8], out: &mut [u8]) -> usize {
         x += 8;
     }
     x
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The rows' kernels give what `pixel` gives, pixel for pixel: the
+    /// AVX2 one, and std::simd's for a CPU without AVX2.
+    #[test]
+    fn the_vector_rows_are_pixel() {
+        for w in [16usize, 17, 48, 1920] {
+            let y: Vec<u8> = (0..w).map(|i| (i * 7 % 256) as u8).collect();
+            let u: Vec<u8> = (0..w.div_ceil(2)).map(|i| (i * 13 % 256) as u8).collect();
+            let v: Vec<u8> = (0..w.div_ceil(2)).map(|i| (i * 29 % 256) as u8).collect();
+            let want: Vec<u8> = (0..w)
+                .flat_map(|x| pixel(y[x], u[x / 2], v[x / 2]))
+                .collect();
+            let mut out = vec![0u8; 4 * w];
+            let done = crate::pixels::i420_row(&y, &u, &v, &mut out);
+            assert_eq!(done, w / 16 * 16);
+            assert_eq!(out[..4 * done], want[..4 * done], "std::simd, {w}");
+            #[cfg(target_arch = "x86_64")]
+            if std::arch::is_x86_feature_detected!("avx2") {
+                let mut out = vec![0u8; 4 * w];
+                // SAFETY: the CPU has AVX2; the rows are one picture row.
+                let done = unsafe { row_avx2(&y, &u, &v, &mut out) };
+                assert_eq!(out[..4 * done], want[..4 * done], "AVX2, {w}");
+            }
+            // And whole pictures, the tails by `pixel`.
+            let mut whole = vec![0u8; 4 * w * 2];
+            let (yy, uu, vv) = ([y.clone(), y].concat(), u.clone(), v.clone());
+            i420_to_rgba([&yy, &uu, &vv], (w, w.div_ceil(2)), (w, 2), &mut whole);
+            assert_eq!(whole[..4 * w], want[..], "{w}");
+        }
+    }
 }

@@ -1,0 +1,9 @@
+# The app's pixel loops are in std::simd (crates/app/src/pixels.rs), which
+# only the nightly compiler has. This one, fixed by date so a new nightly
+# changes nothing unasked; rustup downloads it the first time. Everything
+# here builds with it, the Worker too (tools.rs `cargo`).
+[toolchain]
+channel = "nightly-2026-12-15"
+components = ["rustfmt", "clippy"]
+targets = ["wasm32-unknown-unknown"]
+profile = "minimal"

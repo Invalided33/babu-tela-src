@@ -97,7 +97,7 @@ fn auth_url(
 ) -> ApiResult<reqwest::Url> {
     reqwest::Url::parse_with_params(
         base,
-        &[
+        [
             ("client_id", client_id),
             ("redirect_uri", redirect),
             ("response_type", "code"),

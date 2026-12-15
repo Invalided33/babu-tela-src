@@ -1667,7 +1667,7 @@ fn cycles_ms(handle: std::os::windows::io::RawHandle) -> Option<f64> {
     // SAFETY: the handle is the child's, open while it lives; the pointer
     // is to a local.
     let ok = unsafe { QueryProcessCycleTime(handle, &mut cycles) };
-    (ok != 0).then(|| cycles as f64 / hz * 1000.0)
+    (ok != 0).then_some(cycles as f64 / hz * 1000.0)
 }
 
 /// The time stamp counter's rate, measured once against the clock.
