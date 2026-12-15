@@ -105,6 +105,9 @@ struct Setup {
     giphy_key: Option<String>,
     /// --ruido: the noise suppression the call in `voz` goes through.
     noise: Option<String>,
+    /// The account the test databases are made in, whose usage each part
+    /// checks first (e2e.rs `check_quota`).
+    cfg: cf::Config,
 }
 
 pub fn run(args: &[String]) -> Result {
@@ -207,6 +210,7 @@ pub fn run(args: &[String]) -> Result {
         env,
         giphy_key,
         noise,
+        cfg,
     };
     let mut numbers = Numbers::new();
     for part in parts {
@@ -357,6 +361,7 @@ fn stickers(s: &Setup, out: &mut Numbers) -> Result {
         env,
         giphy_key: None,
         noise: s.noise.clone(),
+        cfg: s.cfg.clone(),
     };
     // Two stickers of trending in the chat: the fake's by name, GIPHY's by
     // their place in the list.
@@ -1493,6 +1498,7 @@ fn files(s: &Setup, out: &mut Numbers) -> Result {
 /// in its text channel (from all but the first two, who are measured), and
 /// a folder for the apps' profiles and reports.
 fn room(s: &Setup, people: usize, chatter: usize) -> Result<(T, Room, PathBuf)> {
+    crate::e2e::check_quota(&s.cfg)?;
     let t = T::new(s.base.clone(), &s.secret)?;
     let room = block_on(async {
         let room = t.room(&PEOPLE[..people]).await?;

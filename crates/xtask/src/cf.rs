@@ -34,7 +34,7 @@ pub const FILE: &str = "build/cloudflare.json";
 /// The date the Worker runtime behaves as of.
 const COMPATIBILITY_DATE: &str = "2026-10-01";
 
-#[derive(Deserialize, Default)]
+#[derive(Deserialize, Default, Clone)]
 #[serde(rename_all = "camelCase", default)]
 pub struct Config {
     pub conta_id: String,
@@ -303,6 +303,64 @@ impl<'a> Cf<'a> {
         )
         .await?;
         Ok(())
+    }
+
+    /// How much of each of the Workers free plan's daily allowances the
+    /// whole account used since 00:00 UTC, when they start again (Cloudflare's
+    /// analytics, a few minutes behind): what, used, allowed. Every Durable
+    /// Object counts, the tests' databases as much as the real chat, and
+    /// once one allowance runs out the chat stops until the next day.
+    pub async fn usage_today(&self) -> Result<Vec<(&'static str, f64, f64)>> {
+        const QUERY: &str = "query($account: String!, $since: Time!) {
+          viewer { accounts(filter: {accountTag: $account}) {
+            objects: durableObjectsPeriodicGroups(limit: 1, filter: {datetime_geq: $since}) {
+              sum { rowsRead rowsWritten duration }
+            }
+            calls: durableObjectsInvocationsAdaptiveGroups(limit: 1, filter: {datetime_geq: $since}) {
+              sum { requests }
+            }
+            workers: workersInvocationsAdaptive(limit: 1, filter: {datetime_geq: $since}) {
+              sum { requests }
+            }
+          } }
+        }";
+        let since = format!("{}T00:00:00Z", chrono::Utc::now().format("%Y-%m-%d"));
+        let res = self
+            .http
+            .post("https://api.cloudflare.com/client/v4/graphql")
+            .bearer_auth(&self.cfg.api_token)
+            .timeout(std::time::Duration::from_secs(30))
+            .json(&json!({
+                "query": QUERY,
+                "variables": { "account": self.cfg.conta_id, "since": since },
+            }))
+            .send()
+            .await?;
+        let body: Value = res.json().await?;
+        if let Some(e) = body["errors"].as_array().and_then(|e| e.first()) {
+            fail!(
+                "a Cloudflare não mostrou o uso de hoje: {}",
+                e["message"].as_str().unwrap_or("?")
+            );
+        }
+        let account = &body["data"]["viewer"]["accounts"][0];
+        // No group at all is a day with nothing used yet.
+        let sum = |set: &str, field: &str| account[set][0]["sum"][field].as_f64().unwrap_or(0.0);
+        Ok(vec![
+            ("linhas gravadas", sum("objects", "rowsWritten"), 100_000.0),
+            ("linhas lidas", sum("objects", "rowsRead"), 5_000_000.0),
+            (
+                "pedidos ao Durable Object",
+                sum("calls", "requests"),
+                100_000.0,
+            ),
+            (
+                "tempo do Durable Object (GB-s)",
+                sum("objects", "duration"),
+                13_000.0,
+            ),
+            ("pedidos ao Worker", sum("workers", "requests"), 100_000.0),
+        ])
     }
 
     /// Opens <worker>.<conta>.workers.dev. Done last, so nobody arrives

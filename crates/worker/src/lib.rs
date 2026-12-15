@@ -7,7 +7,7 @@
 //! of on a PC. Files are the exception: reading them and taking the parts of
 //! an upload go straight between the Worker and R2 (see files.rs).
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 
 use worker::*;
 
@@ -60,6 +60,11 @@ async fn fetch(req: Request, env: Env, _ctx: Context) -> Result<Response> {
         Ok(res) => Ok(res),
         Err(e) => {
             console_error!("hub: {e}");
+            // The object's own allowance for the day (requests, time) used
+            // up: Cloudflare refuses to run it until 00:00 UTC.
+            if util::out_of_quota(&e.to_string()) {
+                return failure(503, util::OUT_OF_QUOTA);
+            }
             internal()
         }
     }
@@ -67,7 +72,11 @@ async fn fetch(req: Request, env: Env, _ctx: Context) -> Result<Response> {
 
 /// The same body and headers a handler would send for a failure.
 fn internal() -> Result<Response> {
-    let mut res = http::json_error(500, util::INTERNAL)?;
+    failure(500, util::INTERNAL)
+}
+
+fn failure(status: u16, msg: &str) -> Result<Response> {
+    let mut res = http::json_error(status, msg)?;
     http::harden(&mut res);
     Ok(res)
 }
@@ -111,14 +120,22 @@ pub struct Hub {
     /// the network, never hold the chat's state while another request lands.
     pub(crate) env: Env,
     pub(crate) st: RefCell<state::State>,
+    /// Whether the database is ready for this version (`Db::migrate`). When
+    /// it could not be made so (a new database on a day whose writes ran
+    /// out, say), each request tries again and gets the reason meanwhile.
+    ready: Cell<bool>,
 }
 
 impl DurableObject for Hub {
     fn new(ctx: State, env: Env) -> Self {
         let st = state::State::new(ctx, env.clone());
-        // A failure here would leave the object unusable, and the error says
-        // what went wrong better than a later confusing one.
-        st.db.migrate().expect("preparando o banco");
+        let ready = match st.db.migrate() {
+            Ok(()) => true,
+            Err(e) => {
+                console_error!("preparando o banco: {}", e.msg);
+                false
+            }
+        };
         // The app pings every few seconds; answering those in the runtime
         // lets the object stay asleep.
         if let Ok(pair) =
@@ -129,10 +146,17 @@ impl DurableObject for Hub {
         Self {
             env,
             st: RefCell::new(st),
+            ready: Cell::new(ready),
         }
     }
 
     async fn fetch(&self, req: Request) -> Result<Response> {
+        if !self.ready.get() {
+            match self.st.borrow().db.migrate() {
+                Ok(()) => self.ready.set(true),
+                Err(e) => return failure(e.status, &e.msg),
+            }
+        }
         match router::serve(self, req).await {
             Ok(res) => Ok(res),
             Err(e) => {

@@ -16,6 +16,19 @@ pub type ApiResult<T = Value> = Result<T, ApiError>;
 
 pub const INTERNAL: &str = "Erro interno do servidor";
 
+/// What a request gets (status 503) once the account's daily allowance of
+/// Durable Objects on Cloudflare's free plan is used up: rows written or
+/// read, requests, or time. It comes back at 00:00 UTC.
+pub const OUT_OF_QUOTA: &str = "O servidor atingiu o limite diário de uso. Tente de novo depois da meia-noite UTC (21h em Brasília).";
+
+/// Whether an error from the database or from the Durable Object is that
+/// allowance running out ("Exceeded allowed rows written in Durable Objects
+/// free tier.", "... exceeded the daily Cloudflare Durable Objects free tier
+/// limit of ...").
+pub fn out_of_quota(error: &str) -> bool {
+    error.contains("free tier")
+}
+
 pub fn fail<T>(status: u16, msg: impl Into<String>) -> ApiResult<T> {
     Err(ApiError {
         status,

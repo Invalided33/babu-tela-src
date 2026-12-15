@@ -14,7 +14,7 @@ use worker::wasm_bindgen::closure::Closure;
 use worker::wasm_bindgen::{JsCast, JsValue};
 use worker::{SqlStorage, SqlStorageValue, Storage, js_sys};
 
-use crate::util::{ApiError, ApiResult, INTERNAL, fail};
+use crate::util::{ApiError, ApiResult, INTERNAL, OUT_OF_QUOTA, fail, out_of_quota};
 
 /// Bumped whenever SCHEMA or the migrations below change, so a warm object
 /// only runs one query instead of the whole script.
@@ -282,6 +282,23 @@ fn sql(v: &Value) -> SqlStorageValue {
     }
 }
 
+/// What a database error becomes for the request: the day's allowance used
+/// up (503, it comes back at 00:00 UTC) or anything else (500). Either way
+/// the error itself was logged.
+fn db_error(error: &str) -> ApiError {
+    if out_of_quota(error) {
+        ApiError {
+            status: 503,
+            msg: OUT_OF_QUOTA.into(),
+        }
+    } else {
+        ApiError {
+            status: 500,
+            msg: INTERNAL.into(),
+        }
+    }
+}
+
 fn to_json(v: SqlStorageValue) -> Value {
     match v {
         SqlStorageValue::Null => Value::Null,
@@ -307,50 +324,59 @@ impl Db {
         }
     }
 
-    /// Creates the tables the first time, and afterwards costs one query.
+    /// Creates the tables the first time, and afterwards costs one query,
+    /// which only reads: a database already at this version starts even on
+    /// a day whose writes ran out, and can be read until they come back.
     /// It only adds (CREATE TABLE IF NOT EXISTS, and ALTER TABLE ... ADD
     /// COLUMN for ADDED_COLUMNS), so publishing a new version loses no data,
     /// with one exception, asked for and done once: the messages from
     /// before the encryption go (`purge_plain`).
-    pub fn migrate(&self) -> Result<(), String> {
-        let setup = || -> ApiResult<()> {
-            self.exec_only(
-                "CREATE TABLE IF NOT EXISTS meta(k TEXT PRIMARY KEY, v TEXT)",
-                vec![],
-            )?;
-            let at = self
-                .get("SELECT v FROM meta WHERE k = 'schema'", vec![])?
-                .map(|r| r.str("v").to_owned())
-                .unwrap_or_default();
-            if at == SCHEMA_VERSION {
-                return Ok(());
+    pub fn migrate(&self) -> ApiResult<()> {
+        if self.schema_version().as_deref() == Some(SCHEMA_VERSION) {
+            return Ok(());
+        }
+        self.exec_only(
+            "CREATE TABLE IF NOT EXISTS meta(k TEXT PRIMARY KEY, v TEXT)",
+            vec![],
+        )?;
+        self.exec_only(SCHEMA, vec![])?;
+        // Each one only where it is missing: SQLite has no ADD COLUMN IF NOT
+        // EXISTS, and a run cut short halfway must be able to run again.
+        for (table, column, decl) in ADDED_COLUMNS {
+            if !self.columns(table)?.iter().any(|c| c == column) {
+                self.exec_only(
+                    &format!("ALTER TABLE {table} ADD COLUMN {column} {decl}"),
+                    vec![],
+                )?;
             }
-            self.exec_only(SCHEMA, vec![])?;
-            // Each one only where it is missing: SQLite has no ADD COLUMN
-            // IF NOT EXISTS, and a run cut short halfway must be able to
-            // run again.
-            for (table, column, decl) in ADDED_COLUMNS {
-                if !self.columns(table)?.iter().any(|c| c == column) {
-                    self.exec_only(
-                        &format!("ALTER TABLE {table} ADD COLUMN {column} {decl}"),
-                        vec![],
-                    )?;
-                }
-            }
-            self.exec_only(AFTER_COLUMNS, vec![])?;
-            // Keys published before the public record existed go into it.
-            crate::e2e::backfill_log(self)?;
-            // The one deletion here, asked for: the messages the server
-            // could read (from before the end-to-end encryption).
-            self.purge_plain()?;
-            self.exec_only(
-                "INSERT INTO meta(k, v) VALUES('schema', ?)
-                 ON CONFLICT(k) DO UPDATE SET v = excluded.v",
-                params![SCHEMA_VERSION],
-            )?;
-            Ok(())
-        };
-        setup().map_err(|e| format!("preparando o banco: {}", e.msg))
+        }
+        self.exec_only(AFTER_COLUMNS, vec![])?;
+        // Keys published before the public record existed go into it.
+        crate::e2e::backfill_log(self)?;
+        // The one deletion here, asked for: the messages the server could
+        // read (from before the end-to-end encryption).
+        self.purge_plain()?;
+        self.exec_only(
+            "INSERT INTO meta(k, v) VALUES('schema', ?)
+             ON CONFLICT(k) DO UPDATE SET v = excluded.v",
+            params![SCHEMA_VERSION],
+        )?;
+        Ok(())
+    }
+
+    /// The schema version the database is at; None for a new one, which has
+    /// no `meta` yet. Read without logging: a new database failing this is
+    /// not an error, and any real one shows in the migration that follows.
+    fn schema_version(&self) -> Option<String> {
+        let cursor = self
+            .sql
+            .exec("SELECT v FROM meta WHERE k = 'schema'", vec![])
+            .ok()?;
+        let row = cursor.raw().next()?.ok()?;
+        match row.into_iter().next()? {
+            SqlStorageValue::String(v) => Some(v),
+            _ => None,
+        }
     }
 
     /// The messages from before the end-to-end encryption, which the server
@@ -418,10 +444,7 @@ impl Db {
         let binds: Vec<SqlStorageValue> = p.iter().map(sql).collect();
         self.sql.exec(query, binds).map_err(|e| {
             worker::console_error!("erro de banco: {e}");
-            ApiError {
-                status: 500,
-                msg: INTERNAL.into(),
-            }
+            db_error(&e.to_string())
         })
     }
 
@@ -446,10 +469,7 @@ impl Db {
         for row in cursor.raw() {
             let values = row.map_err(|e| {
                 worker::console_error!("lendo linha: {e}");
-                ApiError {
-                    status: 500,
-                    msg: INTERNAL.into(),
-                }
+                db_error(&e.to_string())
             })?;
             let mut r = Row::new();
             for (name, v) in cols.iter().zip(values) {

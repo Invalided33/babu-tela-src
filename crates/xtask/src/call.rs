@@ -207,6 +207,7 @@ pub fn run(args: &[String]) -> Result {
     };
 
     println!("==> Preparando a conversa num banco de teste");
+    crate::e2e::check_quota(&cfg)?;
     let who = &PEOPLE[..people];
     let (header, run, tokens) = block_on(async {
         let t = T::new(cfg.endereco.clone(), &secret)?;

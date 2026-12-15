@@ -71,6 +71,10 @@ pub fn run(args: &[String]) -> Result {
         .ok_or("falta o segredo TEST_HUB (em build/cloudflare.json ou BABUTELA_TEST_HUB)")?;
 
     println!("==> De ponta a ponta contra {base}");
+    // Another server's account is not ours to look at.
+    if let Some(cfg) = cfg.as_ref().filter(|c| c.endereco == base) {
+        check_quota(cfg)?;
+    }
     let started = Instant::now();
     // The whole run is one future, and in a debug build its frames outgrow
     // the main thread's stack (1 MB on Windows): it gets a thread of its own.
@@ -92,6 +96,46 @@ pub fn run(args: &[String]) -> Result {
         "\nTodos os testes passaram ({} s).",
         started.elapsed().as_secs()
     );
+    Ok(())
+}
+
+/// Whether a run may make another test database now. Those databases are
+/// Durable Objects of the real server's account, so they spend the free
+/// plan's daily allowances with the real chat, and once one runs out the
+/// chat stops answering until 00:00 UTC. A run of `medir voz` writes some
+/// 3,500 rows of the 100,000 a day, mostly the two apps' keys of slots of
+/// time. So a run only starts while everything is under half used, which
+/// leaves the other half to the people using the chat. When the usage
+/// cannot be read, the run goes ahead and says so.
+pub(crate) fn check_quota(cfg: &cf::Config) -> Result {
+    let read = block_on(async { cf::Cf::new(cfg)?.usage_today().await })?;
+    let usage = match read {
+        Ok(usage) => usage,
+        Err(e) => {
+            println!("    aviso: não vi o uso de hoje na Cloudflare ({e}); sigo assim mesmo");
+            return Ok(());
+        }
+    };
+    let share = |used: f64, allowed: f64| used / allowed * 100.0;
+    println!(
+        "    uso da conta hoje (UTC): {}",
+        usage
+            .iter()
+            .map(|(what, used, allowed)| format!("{what} {:.0}%", share(*used, *allowed)))
+            .collect::<Vec<_>>()
+            .join(" · ")
+    );
+    if let Some((what, used, allowed)) = usage
+        .iter()
+        .find(|(_, used, allowed)| used * 2.0 >= *allowed)
+    {
+        fail!(
+            "hoje a conta já usou {:.0}% do limite diário de {what} do plano gratuito da \
+             Cloudflare ({used:.0} de {allowed:.0}). Os testes param na metade, para o chat de \
+             verdade não parar até a meia-noite UTC (21h em Brasília); tente de novo depois disso.",
+            share(*used, *allowed)
+        );
+    }
     Ok(())
 }
 

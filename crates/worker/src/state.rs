@@ -756,17 +756,21 @@ impl State {
         else {
             return Ok(0);
         };
+        // Neither write below decides the answer, so a day whose writes ran
+        // out still lets everyone in to read: a session idle too long is
+        // over even if its row stays, and the next request marks it used.
         let t = now();
         if t - row.int("last_used") > SESSION_IDLE {
-            self.db
-                .run("DELETE FROM sessions WHERE token_hash = ?", params![th])?;
+            let _ = self
+                .db
+                .run("DELETE FROM sessions WHERE token_hash = ?", params![th]);
             return Ok(0);
         }
         if t - row.int("last_used") > HOUR {
-            self.db.run(
+            let _ = self.db.run(
                 "UPDATE sessions SET last_used = ? WHERE token_hash = ?",
                 params![t, th],
-            )?;
+            );
         }
         Ok(row.int("user_id"))
     }

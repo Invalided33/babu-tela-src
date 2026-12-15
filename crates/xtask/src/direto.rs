@@ -175,6 +175,7 @@ pub fn run(args: &[String]) -> Result {
     };
 
     println!("==> Preparando a conversa num banco de teste");
+    crate::e2e::check_quota(&cfg)?;
     let t = T::new(cfg.endereco.clone(), &secret)?;
     let room = block_on(t.room(&[("ana", "Ana"), ("beto", "Beto")]))??;
     let dir = std::env::temp_dir().join(format!("babutela-direto-{}", t.run));
