@@ -394,28 +394,31 @@ pub fn readers(st: &mut State, q: &mut Req) -> ApiResult {
 /// Each PC of `uid` (heard from in the last `DEVICE_GONE`) with its key of
 /// the slot `at` falls in, at the finest level it has one.
 fn slot_keys_at(st: &State, uid: i64, at: i64) -> ApiResult<Vec<Value>> {
-    let slot = |l: usize| at.div_euclid(SLOT_MS[l]);
-    let rows = st.db.all(
-        "SELECT s.device, s.level, s.prekey FROM e2e_slots s
-           JOIN e2e_devices d ON d.user_id = s.user_id AND d.device = s.device
-          WHERE s.user_id = ? AND d.seen >= ?
-            AND ((s.level = 0 AND s.slot = ?) OR (s.level = 1 AND s.slot = ?)
-              OR (s.level = 2 AND s.slot = ?) OR (s.level = 3 AND s.slot = ?))
-          ORDER BY s.device, s.level",
-        params![uid, now() - DEVICE_GONE, slot(0), slot(1), slot(2), slot(3)],
-    )?;
-    let mut out = Vec::new();
-    let mut last = String::new();
-    for r in rows {
-        if r.str("device") == last {
-            continue;
-        }
-        last = r.str("device").to_owned();
-        if let Ok(v) = serde_json::from_str::<Value>(r.str("prekey")) {
-            out.push(v);
+    // Each PC's key, from the finest level up: the first one found stays.
+    let mut found = std::collections::BTreeMap::new();
+    for l in 0..SLOT_MS.len() {
+        let slot = at.div_euclid(SLOT_MS[l]);
+        // A query per level, for its place in the ring: in one (with OR)
+        // SQLite reads all of the account's keys. The slot too, as a place
+        // holds the key of an earlier one once that has ended.
+        for r in st.db.all(
+            "SELECT s.device, s.prekey FROM e2e_slots s
+               JOIN e2e_devices d ON d.user_id = s.user_id AND d.device = s.device
+              WHERE s.user_id = ? AND s.level = ? AND s.pos = ? AND s.slot = ? AND d.seen >= ?",
+            params![
+                uid,
+                l as i64,
+                slot.rem_euclid(SLOT_RING[l]),
+                slot,
+                now() - DEVICE_GONE
+            ],
+        )? {
+            if let Ok(v) = serde_json::from_str::<Value>(r.str("prekey")) {
+                found.entry(r.str("device").to_owned()).or_insert(v);
+            }
         }
     }
-    Ok(out)
+    Ok(found.into_values().collect())
 }
 
 const DAY_MS: i64 = 86_400_000;
@@ -429,6 +432,21 @@ pub const PREKEY_DAYS: i64 = 7;
 /// many of each a PC publishes ahead: 3 hours, 3 days, 100 days, 58 weeks.
 pub const SLOT_MS: [i64; 4] = [60_000, 3_600_000, DAY_MS, 7 * DAY_MS];
 pub const SLOT_AHEAD: [i64; 4] = [180, 72, 100, 58];
+/// How far a PC's clock may be from the server's, in slots of each level: a
+/// quarter of an hour of minutes, two of the others (`put_slots`).
+const SLOT_SLACK: [i64; 4] = [15, 2, 2, 2];
+/// The places in each PC's ring of keys of a level (`pos` is a slot's number
+/// modulo this). A key `put_slots` takes reaches at most `SLOT_AHEAD` and
+/// `SLOT_SLACK` past the current slot, so the one whose place it takes ended
+/// more than `SLOT_SLACK` slots ago, before any slot `readers` asks for (ten
+/// minutes back at most): a key in use is never written over, and none has
+/// to be deleted when its slot ends.
+pub const SLOT_RING: [i64; 4] = [
+    SLOT_AHEAD[0] + 2 * SLOT_SLACK[0] + 1,
+    SLOT_AHEAD[1] + 2 * SLOT_SLACK[1] + 1,
+    SLOT_AHEAD[2] + 2 * SLOT_SLACK[2] + 1,
+    SLOT_AHEAD[3] + 2 * SLOT_SLACK[3] + 1,
+];
 /// How far ahead any slot key reaches (the weeks'), and a little more.
 const SLOTS_REACH: i64 = (SLOT_AHEAD[3] + 2) * SLOT_MS[3];
 /// A PC not heard from for this long is taken for gone: its keys go, and
@@ -450,20 +468,21 @@ fn device_of(q: &Req) -> ApiResult<String> {
     Ok(d)
 }
 
-/// The newest slot of each level this PC published (null for none).
-fn slots_held(st: &State, uid: i64, device: &str) -> ApiResult<Vec<Value>> {
-    let mut have = Vec::new();
-    for l in 0..SLOT_MS.len() {
-        have.push(
-            st.db
-                .get(
-                    "SELECT MAX(slot) AS n FROM e2e_slots WHERE user_id = ? AND device = ? AND level = ?",
-                    params![uid, device, l as i64],
-                )?
-                .map_or(Value::Null, |r| r.val("n")),
-        );
-    }
-    Ok(have)
+/// The newest slot of each level this PC published (None for none), as
+/// `put_slots` keeps it in `e2e_devices.have`: the ring is in no order of
+/// slot, and finding the newest there would read all of its rows.
+fn slots_held(st: &State, uid: i64, device: &str) -> ApiResult<Vec<Option<i64>>> {
+    let have = st
+        .db
+        .get(
+            "SELECT have FROM e2e_devices WHERE user_id = ? AND device = ?",
+            params![uid, device],
+        )?
+        .and_then(|r| serde_json::from_str::<Vec<Option<i64>>>(r.str("have")).ok())
+        .unwrap_or_default();
+    Ok((0..SLOT_MS.len())
+        .map(|l| have.get(l).copied().flatten())
+        .collect())
 }
 
 /// PUT /api/e2e/slots {device, slots: [{l, s, kem, sig}]}: this PC's X-Wing
@@ -482,44 +501,54 @@ pub fn put_slots(st: &mut State, q: &mut Req) -> ApiResult {
         return fail(400, "Chaves demais de uma vez");
     }
     let t = now();
+    // All checked before any is kept, so a list turned down writes nothing.
+    let mut keys = Vec::with_capacity(list.len());
     for p in &list {
         let l = p.get("l").and_then(Value::as_u64).unwrap_or(u64::MAX) as usize;
         let s = p.get("s").and_then(Value::as_i64).unwrap_or(i64::MIN);
         let (kem, sig) = (str(p.get("kem")), str(p.get("sig")));
-        // Clocks a little apart: a quarter of an hour of minutes either way.
-        let slack = if l == 0 { 15 } else { 2 };
         let ok = l < SLOT_MS.len()
-            && s >= t.div_euclid(SLOT_MS[l]) - slack
-            && s <= t.div_euclid(SLOT_MS[l]) + SLOT_AHEAD[l] + slack
+            && s >= t.div_euclid(SLOT_MS[l]) - SLOT_SLACK[l]
+            && s <= t.div_euclid(SLOT_MS[l]) + SLOT_AHEAD[l] + SLOT_SLACK[l]
             && is_b64(&kem, 1216)
             && is_b64(&sig, 64);
         if !ok {
             return fail(400, "Chave de prazo inválida");
         }
+        keys.push((l, s, kem, sig));
+    }
+    let mut have = slots_held(st, q.uid, &device)?;
+    for (l, s, kem, sig) in keys {
         let prekey = json!({ "d": device, "l": l, "s": s, "kem": kem, "sig": sig });
+        // Its place in the ring, over the ended key there; never over a
+        // newer one (a clock that went back).
         st.db.run(
-            "INSERT INTO e2e_slots(user_id, device, level, slot, ends, prekey) VALUES(?, ?, ?, ?, ?, ?)
-             ON CONFLICT(user_id, device, level, slot) DO UPDATE SET prekey = excluded.prekey",
+            "INSERT INTO e2e_slots(user_id, level, pos, device, slot, ends, prekey)
+             VALUES(?, ?, ?, ?, ?, ?, ?)
+             ON CONFLICT(user_id, level, pos, device) DO UPDATE
+               SET slot = excluded.slot, ends = excluded.ends, prekey = excluded.prekey
+               WHERE excluded.slot >= e2e_slots.slot",
             params![
                 q.uid,
-                device,
                 l as i64,
+                s.rem_euclid(SLOT_RING[l]),
+                device,
                 s,
                 (s + 1) * SLOT_MS[l],
                 prekey.to_string()
             ],
         )?;
+        // (None is less than any slot.)
+        have[l] = have[l].max(Some(s));
     }
+    // The same row as when it was heard from: keeping the newest slots
+    // writes nothing more.
     st.db.run(
-        "INSERT INTO e2e_devices(user_id, device, seen) VALUES(?, ?, ?)
-         ON CONFLICT(user_id, device) DO UPDATE SET seen = excluded.seen",
-        params![q.uid, device, t],
+        "INSERT INTO e2e_devices(user_id, device, seen, have) VALUES(?, ?, ?, ?)
+         ON CONFLICT(user_id, device) DO UPDATE SET seen = excluded.seen, have = excluded.have",
+        params![q.uid, device, t, json!(have).to_string()],
     )?;
-    st.db.run(
-        "DELETE FROM e2e_slots WHERE user_id = ? AND device = ? AND ends < ?",
-        params![q.uid, device, t],
-    )?;
-    Ok(json!({ "have": slots_held(st, q.uid, &device)? }))
+    Ok(json!({ "have": have }))
 }
 
 /// GET /api/e2e/slots?device=: the newest slot of each level this PC has

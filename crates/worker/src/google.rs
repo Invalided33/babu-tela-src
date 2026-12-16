@@ -39,6 +39,10 @@ const UNEXPECTED: &str = "O Google não respondeu como esperado. Tente de novo."
 /// User names made from an e-mail stop here, leaving room for a number.
 const BASE_LEN: usize = 24;
 
+/// New accounts a day, for the whole server: a crowd of them made at once
+/// would write the chat's day away (google_user).
+const NEW_ACCOUNTS_PER_DAY: u32 = 50;
+
 /// The OAuth client the Worker's secrets name.
 struct Config {
     client_id: String,
@@ -245,6 +249,14 @@ impl State {
             }
             return Ok(json!({ "token": self.new_session(uid)?, "id": uid, "created": false }));
         }
+        // A new account writes some hundreds of rows on its first day (its
+        // keys above all), so only so many come in a day.
+        self.limit_msg(
+            "contas-novas",
+            NEW_ACCOUNTS_PER_DAY,
+            86_400_000,
+            "Muitas contas novas hoje. Tente de novo amanhã.",
+        )?;
         let username = self.free_username(&username_base(&who.email, &who.name))?;
         let mut display = truncate(&who.name, DISPLAY_LEN);
         if display.is_empty() {

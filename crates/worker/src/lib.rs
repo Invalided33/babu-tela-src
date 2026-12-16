@@ -52,6 +52,12 @@ async fn fetch(req: Request, env: Env, _ctx: Context) -> Result<Response> {
         http::harden(&mut res);
         return Ok(res);
     }
+    // A body bigger than any route of the chat takes is turned down here,
+    // before the object reads it into its memory: one request of tens of MB
+    // would have it start over, for everyone.
+    if let Some(refused) = oversized(&req) {
+        return failure(refused.0, refused.1);
+    }
     let hub = env
         .durable_object(HUB)?
         .id_from_name(&hub_name(&req, &env))?
@@ -67,6 +73,30 @@ async fn fetch(req: Request, env: Env, _ctx: Context) -> Result<Response> {
             }
             internal()
         }
+    }
+}
+
+/// The status and message for a body the object must not read: bigger than
+/// the route takes (`http::MAX_BODY` for JSON, `files::LEGACY_MAX` and its
+/// form for the old single upload), or of no stated size where one is
+/// needed to know.
+fn oversized(req: &Request) -> Option<(u16, &'static str)> {
+    let header = |name: &str| req.headers().get(name).ok().flatten();
+    let max = if req.path() == "/api/upload" {
+        files::LEGACY_MAX + (1 << 20)
+    } else {
+        http::MAX_BODY
+    };
+    match header("content-length").map(|v| v.trim().parse::<usize>()) {
+        Some(Ok(n)) if n > max => Some((413, "Pedido grande demais")),
+        Some(Ok(_)) => None,
+        Some(Err(_)) => Some((400, "Pedido inválido")),
+        // A body of no stated size (streamed, or HTTP/2 without the header):
+        // only the old upload ever sent one so.
+        None if req.inner().body().is_some() && req.path() != "/api/upload" => {
+            Some((411, "Pedido sem tamanho"))
+        }
+        None => None,
     }
 }
 

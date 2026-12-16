@@ -94,7 +94,12 @@ pub fn message(st: &mut State, ws: &WebSocket, raw: &[u8]) -> Option<i64> {
     };
     let joining = str(m.get("op")) == "voice_join";
     let sent = str(m.get("op")) == "message";
-    if let Err(ApiError { msg, .. }) = dispatch(st, ws, &me, &m) {
+    let before = st.db.written();
+    let done = dispatch(st, ws, &me, &m);
+    // What it wrote counts in the account's day (`identify` names it).
+    let wrote = st.db.written() - before;
+    st.charge(me.uid, wrote);
+    if let Err(ApiError { msg, .. }) = done {
         // A call turned down says which: the app went in on its side
         // already, and leaves it.
         let d = if joining {
@@ -220,7 +225,10 @@ fn dispatch(st: &mut State, ws: &WebSocket, me: &Sock, m: &Map<String, Value>) -
                 test: false,
                 remove: Vec::new(),
             };
-            if let Err(e) = send_message(st, &mut q) {
+            let sent = st
+                .within_budget(uid)
+                .and_then(|()| send_message(st, &mut q));
+            if let Err(e) = sent {
                 let failed = json!({ "nonce": str(m.get("nonce")), "message": e.msg });
                 let _ = ws.send_with_str(event("SEND_FAILED", &failed));
             }
@@ -244,6 +252,11 @@ fn dispatch(st: &mut State, ws: &WebSocket, me: &Sock, m: &Map<String, Value>) -
             if !matches!(picked.as_str(), "online" | "idle" | "dnd" | "invisible") {
                 return Ok(());
             }
+            // Each one is a row written: a person picks a few a day.
+            if !st.hit(&format!("status:{uid}"), 20, 60_000) {
+                return Ok(());
+            }
+            st.within_budget(uid)?;
             st.set_picked_status(uid, &picked)?;
             st.send(uid, "STATUS", &json!({ "status": picked }));
             st.emit_presence(uid)?;

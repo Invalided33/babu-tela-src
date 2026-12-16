@@ -6,7 +6,7 @@
 //! Durable Object SQL is synchronous (`exec` returns rows right away), so
 //! every handler stays a plain function, like it was with rusqlite.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use serde_json::{Map, Number, Value};
@@ -18,7 +18,7 @@ use crate::util::{ApiError, ApiResult, INTERNAL, OUT_OF_QUOTA, fail, out_of_quot
 
 /// Bumped whenever SCHEMA or the migrations below change, so a warm object
 /// only runs one query instead of the whole script.
-const SCHEMA_VERSION: &str = "17";
+const SCHEMA_VERSION: &str = "18";
 
 /// Columns that came after their table, added to it where missing (a table
 /// made by an older version), as `migrate` does: table, column, its type.
@@ -42,6 +42,9 @@ const SCHEMA_VERSION: &str = "17";
 ///   once (14).
 /// - members.nick: what this member is called in this server (their
 ///   nickname), or NULL for their own name (15).
+/// - e2e_devices.have: the newest slot of time of each level the PC
+///   published a key of (JSON list, null for none; e2e.rs `put_slots`),
+///   which its ring of keys has in no order (18).
 const ADDED_COLUMNS: &[(&str, &str, &str)] = &[
     ("servers", "icon", "TEXT"),
     ("servers", "private", "INTEGER NOT NULL DEFAULT 0"),
@@ -53,6 +56,7 @@ const ADDED_COLUMNS: &[(&str, &str, &str)] = &[
     ("messages", "gone_at", "INTEGER"),
     ("voice_holds", "session", "TEXT NOT NULL DEFAULT ''"),
     ("members", "nick", "TEXT"),
+    ("e2e_devices", "have", "TEXT NOT NULL DEFAULT '[]'"),
 ];
 
 // `google_sub` is the Google account a user signs in with (its `sub`, which
@@ -82,11 +86,26 @@ const ADDED_COLUMNS: &[(&str, &str, &str)] = &[
 // PC of an account (`device`, a random id of its own) publishes in
 // `e2e_slots` an X-Wing key for each slot of time ahead (a minute, an
 // hour, a day, a week), whose secret it deletes when the slot ends;
-// `e2e_devices` says when each one last did. A sender seals a session's
-// key in `e2e_seals` for each PC that reads it, to the key of the slot
-// its messages disappear in, and the row goes when that key does (`dies`):
-// a copy of the database kept from before (Cloudflare keeps 30 days of
+// `e2e_devices` says when each one last did, and the newest slot of each
+// level it published (`have`). A sender seals a session's key in
+// `e2e_seals` for each PC that reads it, to the key of the slot its
+// messages disappear in, and the row goes when that key does (`dies`): a
+// copy of the database kept from before (Cloudflare keeps 30 days of
 // them) opens nothing after that.
+//
+// What they cost is most of what the chat writes, as Cloudflare counts it
+// (a row added costs one more for each index; one deleted, one): a PC left
+// on all day publishes some 1,465 keys a day, 1,440 of them of minutes.
+// Since 18 the keys of each level sit in a ring (`pos`, e2e.rs
+// `SLOT_RING`): a new slot's key takes the row of one long ended, so none
+// is deleted when its slot ends, and the table has no index besides its
+// key (WITHOUT ROWID). A key costs one row written instead of four (three
+// to add it, one to delete it), and a PC on all day some 1,600 rows of the
+// 100,000 the free plan writes a day, instead of 6,000. A seal, with no
+// index of its channel and no rowid either, costs two rows to add instead
+// of four. (Their rows, of about 2 KB, each take a page past their first
+// 500 bytes without the rowid: about 2 MB per PC instead of 1, of the
+// plan's 5 GB.)
 //
 // Channels of tasks (16; tasks.rs): `task_boards` holds the id of each
 // board's key in use, how much it holds encrypted, and whether it needs a
@@ -186,10 +205,9 @@ CREATE TABLE IF NOT EXISTS e2e_prekeys(
   user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE, day INTEGER NOT NULL,
   prekey TEXT NOT NULL, PRIMARY KEY(user_id, day));
 CREATE TABLE IF NOT EXISTS e2e_slots(
-  user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE, device TEXT NOT NULL,
-  level INTEGER NOT NULL, slot INTEGER NOT NULL, ends INTEGER NOT NULL, prekey TEXT NOT NULL,
-  PRIMARY KEY(user_id, device, level, slot));
-CREATE INDEX IF NOT EXISTS e2e_slots_ends ON e2e_slots(ends);
+  user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE, level INTEGER NOT NULL,
+  pos INTEGER NOT NULL, device TEXT NOT NULL, slot INTEGER NOT NULL, ends INTEGER NOT NULL,
+  prekey TEXT NOT NULL, PRIMARY KEY(user_id, level, pos, device)) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS e2e_devices(
   user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE, device TEXT NOT NULL,
   seen INTEGER NOT NULL, PRIMARY KEY(user_id, device));
@@ -197,9 +215,8 @@ CREATE TABLE IF NOT EXISTS e2e_seals(
   sid TEXT NOT NULL, user_id INTEGER NOT NULL, device TEXT NOT NULL,
   channel_id INTEGER NOT NULL REFERENCES channels(id) ON DELETE CASCADE,
   sender_id INTEGER NOT NULL, created INTEGER NOT NULL, dies INTEGER NOT NULL,
-  sealed TEXT NOT NULL, PRIMARY KEY(sid, user_id, device));
+  sealed TEXT NOT NULL, PRIMARY KEY(sid, user_id, device)) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS e2e_seals_dies ON e2e_seals(dies);
-CREATE INDEX IF NOT EXISTS e2e_seals_channel ON e2e_seals(channel_id);
 CREATE TABLE IF NOT EXISTS task_boards(
   channel_id INTEGER PRIMARY KEY REFERENCES channels(id) ON DELETE CASCADE,
   kid TEXT NOT NULL, bytes INTEGER NOT NULL DEFAULT 0, rekey INTEGER NOT NULL DEFAULT 0,
@@ -314,6 +331,10 @@ fn to_json(v: SqlStorageValue) -> Value {
 pub struct Db {
     sql: SqlStorage,
     storage: Storage,
+    /// The rows its statements wrote so far, as Cloudflare counts them (an
+    /// index's rows too), for the accounts' daily budget (state.rs
+    /// `charge`).
+    written: Cell<u64>,
 }
 
 impl Db {
@@ -321,7 +342,18 @@ impl Db {
         Db {
             sql: storage.sql(),
             storage,
+            written: Cell::new(0),
         }
+    }
+
+    /// The rows written so far (see `written`).
+    pub fn written(&self) -> u64 {
+        self.written.get()
+    }
+
+    fn count(&self, cursor: &worker::SqlCursor) {
+        self.written
+            .set(self.written.get() + cursor.rows_written() as u64);
     }
 
     /// Creates the tables the first time, and afterwards costs one query,
@@ -351,6 +383,7 @@ impl Db {
             }
         }
         self.exec_only(AFTER_COLUMNS, vec![])?;
+        self.to_18()?;
         // Keys published before the public record existed go into it.
         crate::e2e::backfill_log(self)?;
         // The one deletion here, asked for: the messages the server could
@@ -362,6 +395,87 @@ impl Db {
             params![SCHEMA_VERSION],
         )?;
         Ok(())
+    }
+
+    /// Schema 18 (see SCHEMA): the keys of slots of time in their ring, and
+    /// the sealed session keys without the index of their channel, both
+    /// WITHOUT ROWID. Each table from before is renamed out of the way (the
+    /// seals' indexes dropped, as SCHEMA gives one's name to the new
+    /// table's), made again and given its rows still in use, all in one
+    /// transaction: a run cut short changes nothing, and the next one does
+    /// it all.
+    fn to_18(&self) -> ApiResult<()> {
+        let sql_of = |table: &str| -> ApiResult<String> {
+            Ok(self
+                .get(
+                    "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = ?",
+                    params![table],
+                )?
+                .map(|r| r.str("sql").to_owned())
+                .unwrap_or_default())
+        };
+        let slots = !sql_of("e2e_slots")?.contains("WITHOUT ROWID");
+        let seals = !sql_of("e2e_seals")?.contains("WITHOUT ROWID");
+        if !slots && !seals {
+            return Ok(());
+        }
+        self.tx(|| {
+            if slots {
+                self.exec_only("ALTER TABLE e2e_slots RENAME TO e2e_slots_17", vec![])?;
+            }
+            if seals {
+                self.exec_only("ALTER TABLE e2e_seals RENAME TO e2e_seals_17", vec![])?;
+                self.exec_only("DROP INDEX IF EXISTS e2e_seals_dies", vec![])?;
+                self.exec_only("DROP INDEX IF EXISTS e2e_seals_channel", vec![])?;
+            }
+            // Makes the new ones (the rest is there already).
+            self.exec_only(SCHEMA, vec![])?;
+            let t = crate::util::now();
+            if slots {
+                // The keys of slots to come, and of those that ended in the
+                // last ten minutes, which a sender's clock may still be in
+                // (e2e.rs `readers`): fewer than a ring's places.
+                let ring = crate::e2e::SLOT_RING;
+                self.exec_only(
+                    "INSERT INTO e2e_slots(user_id, level, pos, device, slot, ends, prekey)
+                     SELECT user_id, level,
+                            slot % CASE level WHEN 0 THEN ? WHEN 1 THEN ? WHEN 2 THEN ? ELSE ? END,
+                            device, slot, ends, prekey
+                       FROM e2e_slots_17 WHERE ends > ? AND level BETWEEN 0 AND 3 ORDER BY slot DESC
+                     ON CONFLICT DO NOTHING",
+                    params![ring[0], ring[1], ring[2], ring[3], t - 10 * 60_000],
+                )?;
+                // The newest slot of each level of each PC, which the ring
+                // has in no order (e2e.rs `slots_held`).
+                let top = |l: i64| {
+                    format!(
+                        "(SELECT MAX(slot) FROM e2e_slots_17 s WHERE s.user_id = e2e_devices.user_id
+                           AND s.device = e2e_devices.device AND s.level = {l})"
+                    )
+                };
+                self.exec_only(
+                    &format!(
+                        "UPDATE e2e_devices SET have = json_array({}, {}, {}, {})",
+                        top(0),
+                        top(1),
+                        top(2),
+                        top(3)
+                    ),
+                    vec![],
+                )?;
+                self.exec_only("DROP TABLE e2e_slots_17", vec![])?;
+            }
+            if seals {
+                self.exec_only(
+                    "INSERT INTO e2e_seals(sid, user_id, device, channel_id, sender_id, created, dies, sealed)
+                     SELECT sid, user_id, device, channel_id, sender_id, created, dies, sealed
+                       FROM e2e_seals_17 WHERE dies > ?",
+                    params![t],
+                )?;
+                self.exec_only("DROP TABLE e2e_seals_17", vec![])?;
+            }
+            Ok(())
+        })
     }
 
     /// The schema version the database is at; None for a new one, which has
@@ -450,7 +564,8 @@ impl Db {
 
     /// Runs a statement whose rows do not matter.
     fn exec_only(&self, query: &str, p: Vec<Value>) -> ApiResult<()> {
-        self.exec(query, p)?;
+        let cursor = self.exec(query, p)?;
+        self.count(&cursor);
         Ok(())
     }
 
@@ -477,6 +592,7 @@ impl Db {
             }
             out.push(r);
         }
+        self.count(&cursor);
         Ok(out)
     }
 
@@ -577,7 +693,8 @@ mod tests {
             // Nothing that could make the statement more than one column.
             for name in [table, column] {
                 assert!(
-                    name.bytes().all(|b| b.is_ascii_lowercase() || b == b'_'),
+                    name.bytes()
+                        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_'),
                     "{name}"
                 );
             }

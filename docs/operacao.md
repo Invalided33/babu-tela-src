@@ -48,6 +48,20 @@ O comando instala o alvo `wasm32-unknown-unknown` e a versão de `worker-build` 
 
 Para atualizar o código mantendo o banco, repita o comando sobre o mesmo Worker. Excluir o Worker no painel causa perda das contas e mensagens armazenadas em seu Durable Object. O deploy grava os segredos com valor preenchido e preserva os já publicados quando o campo local fica vazio. Para desativar uma integração, remova também o segredo correspondente no Worker. O deploy remove automaticamente as antigas chaves `REALTIME_APP_ID` e `REALTIME_APP_SECRET` do SFU.
 
+### Limites do plano gratuito
+
+No plano gratuito da Cloudflare, os Durable Objects da conta têm cotas diárias de 100.000 requisições, 100.000 linhas gravadas e 5 milhões de linhas lidas. O uso recomeça às 00:00 UTC (21h em Brasília). Quando uma cota acaba, o chat responde com o erro 503 e uma mensagem que explica o motivo e informa quando o servidor volta. [Preços dos Durable Objects](https://developers.cloudflare.com/durable-objects/platform/pricing/)
+
+A maior parte das gravações vem das chaves das conversas temporárias. Cada PC com o app aberto publica uma chave por minuto, e um PC ligado o dia todo grava cerca de 1.600 linhas por dia. Cada mensagem grava cerca de 5 linhas. Em uma conversa temporária, cada nova chave de envio grava mais 2 linhas por PC que lê a conversa.
+
+O servidor também limita o uso de cada conta:
+
+- Uma conta pode gravar até 10.000 linhas por dia. Depois disso, o servidor recusa os envios e as alterações dessa conta até 00:00 UTC, mas a leitura continua.
+- O servidor aceita até 50 contas novas por dia.
+- O Worker recusa pedidos maiores que 1 MiB antes que eles cheguem ao Durable Object. A exceção é o envio de arquivo em um único pedido, usado pelos apps até a versão 0.9.2, que aceita até 26 MiB.
+
+Esses limites impedem que uma conta sozinha esgote as cotas do dia. Uma enxurrada de requisições ou muitas contas ao mesmo tempo ainda esgotam o plano gratuito: bastam cerca de 100.000 requisições em um dia, pouco mais de uma por segundo. O plano Workers Paid (US$ 5 por mês) não tem cotas diárias. Ele inclui 50 milhões de linhas gravadas e 1 milhão de requisições aos Durable Objects por mês, cobra o que passar disso e permite definir um limite de gastos. No plano gratuito, a alternativa é ligar o Worker a um domínio próprio na Cloudflare e criar a regra de rate limiting por IP que o plano oferece. Essa regra bloqueia o excesso antes que ele chegue ao Worker. [Regras de rate limiting](https://developers.cloudflare.com/waf/rate-limiting-rules/)
+
 ## Gerar o instalador
 
 1. No PC de cada assinante, execute `cargo xtask chave`. A chave privada fica em `%USERPROFILE%\.babutela\chave-atualizacoes.txt` ou no arquivo indicado por `BABUTELA_CHAVE_ATUALIZACOES`. O comando exibe a chave pública. Guarde uma cópia da chave privada fora desse computador. A perda das chaves exigidas para o quórum obriga os usuários a reinstalar o app manualmente para trocar de assinantes.

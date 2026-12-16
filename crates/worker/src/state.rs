@@ -42,6 +42,31 @@ pub const VOICE_HOLD: i64 = 15_000;
 /// call is an offer, an answer and a few candidates).
 const HELD_MAIL: i64 = 64;
 
+const DAY: i64 = 24 * HOUR;
+
+/// The rows one account may have the server write in a day (from 00:00 UTC,
+/// when Cloudflare's count starts again), counted as Cloudflare counts them
+/// (`Db::written`): a tenth of the 100,000 the free plan allows the whole
+/// server. An account with three PCs on all day writes about half of it,
+/// most of that their keys of slots of time (some 1,600 rows a day each).
+/// Past it, what the account sends that would write is refused until the
+/// next day; reading goes on.
+pub const WRITE_BUDGET: u64 = 10_000;
+
+pub const OVER_BUDGET: &str = "Esta conta já gravou o máximo de hoje no servidor. Ler continua; enviar volta depois da meia-noite UTC (21h em Brasília).";
+
+/// The day's rows of each account are counted in memory and saved this
+/// often (and read back after the object restarts): keeping the count
+/// costs a row in about every hundred it counts.
+const BUDGET_SAVE_EVERY: u64 = 100;
+
+/// One account's rows written on one day (`charge`).
+pub struct Spent {
+    day: i64,
+    rows: u64,
+    saved: u64,
+}
+
 /// One rate-limit window.
 pub struct Bucket {
     pub start: i64,
@@ -90,6 +115,9 @@ pub struct State {
     ctx: DoState,
     /// Short rate-limit windows.
     pub lim: HashMap<String, Bucket>,
+    /// Each account's rows written today (`charge`), read from the database
+    /// the first time they are needed.
+    spent: HashMap<i64, Spent>,
     /// The open connections, read from the sockets once per message.
     socks: RefCell<Option<Vec<(WebSocket, Sock)>>>,
     /// The places held in calls (see `VOICE_HOLD`), read from the database
@@ -109,6 +137,7 @@ impl State {
             env,
             ctx,
             lim: HashMap::new(),
+            spent: HashMap::new(),
             socks: RefCell::new(None),
             holds: RefCell::new(None),
             trash: Vec::new(),
@@ -530,17 +559,80 @@ impl State {
             Some(r) if t - r.int("start") <= window_ms => (r.int("start"), r.int("n")),
             _ => (t, 0),
         };
-        let n = n + 1;
+        // Past the limit nothing more is counted: a request turned down
+        // writes nothing, however many come.
+        if n >= i64::from(max) {
+            return Ok(false);
+        }
         self.db.run(
             "INSERT INTO limits(k, start, n) VALUES(?, ?, ?)
              ON CONFLICT(k) DO UPDATE SET start = excluded.start, n = excluded.n",
-            params![key, start, n],
+            params![key, start, n + 1],
         )?;
-        Ok(n <= i64::from(max))
+        Ok(true)
     }
 
     pub fn limit(&mut self, key: &str, max: u32, window_ms: i64) -> ApiResult<()> {
         self.limit_msg(key, max, window_ms, crate::routes::TOO_MANY)
+    }
+
+    /// Whether `uid` has used up today's rows (`WRITE_BUDGET`).
+    pub fn over_budget(&mut self, uid: i64) -> bool {
+        uid != 0 && self.spent_of(uid).rows >= WRITE_BUDGET
+    }
+
+    /// Fails with 429 once `uid` has used up today's rows.
+    pub fn within_budget(&mut self, uid: i64) -> ApiResult<()> {
+        if self.over_budget(uid) {
+            return fail(429, OVER_BUDGET);
+        }
+        Ok(())
+    }
+
+    /// Adds to `uid`'s day the rows a request or a gateway message of theirs
+    /// wrote.
+    pub fn charge(&mut self, uid: i64, rows: u64) {
+        if uid == 0 || rows == 0 {
+            return;
+        }
+        let spent = self.spent_of(uid);
+        spent.rows += rows;
+        if spent.rows - spent.saved < BUDGET_SAVE_EVERY {
+            return;
+        }
+        spent.saved = spent.rows;
+        let (start, n) = (spent.day * DAY, spent.rows);
+        // A failure only means a little of the count is lost on a restart.
+        let _ = self.db.run(
+            "INSERT INTO limits(k, start, n) VALUES(?, ?, ?)
+             ON CONFLICT(k) DO UPDATE SET start = excluded.start, n = excluded.n",
+            params![format!("gravou:{uid}"), start, n],
+        );
+    }
+
+    fn spent_of(&mut self, uid: i64) -> &mut Spent {
+        let day = now().div_euclid(DAY);
+        if self.spent.get(&uid).is_none_or(|s| s.day != day) {
+            let saved = self
+                .db
+                .get(
+                    "SELECT start, n FROM limits WHERE k = ?",
+                    params![format!("gravou:{uid}")],
+                )
+                .ok()
+                .flatten()
+                .filter(|r| r.int("start") == day * DAY)
+                .map_or(0, |r| r.int("n").max(0) as u64);
+            self.spent.insert(
+                uid,
+                Spent {
+                    day,
+                    rows: saved,
+                    saved,
+                },
+            );
+        }
+        self.spent.get_mut(&uid).expect("posto acima")
     }
 
     pub fn limit_msg(&mut self, key: &str, max: u32, window_ms: i64, msg: &str) -> ApiResult<()> {
@@ -570,9 +662,12 @@ impl State {
     pub fn sweep(&mut self) {
         let t = now();
         self.lim.retain(|_, b| t - b.start <= HOUR);
+        self.spent.retain(|_, s| s.day == t.div_euclid(DAY));
+        // A day: the longest window kept here (the keys' limits of a day,
+        // the rows an account wrote today), which an hour cut short.
         let _ = self
             .db
-            .run("DELETE FROM limits WHERE ? - start > ?", params![t, HOUR]);
+            .run("DELETE FROM limits WHERE ? - start > ?", params![t, DAY]);
         // A message sent again comes within seconds; a day is plenty.
         let _ = self
             .db
@@ -598,16 +693,16 @@ impl State {
     /// The keys of the apps from before the slots of time (e2e.rs
     /// `put_slots`): a session of theirs in a conversation whose messages
     /// disappear goes two days past its messages' time (it is used for a
-    /// day). And the public keys of slots that ended, and of the PCs that
-    /// stopped publishing them a month ago, taken for gone.
+    /// day). And the public keys of slots of the PCs that stopped publishing
+    /// them a month ago, taken for gone. (The keys of slots that ended stay
+    /// in their ring until a newer one takes their place: deleting each would
+    /// write a row for each, and nobody asks for them.)
     fn sweep_keys(&mut self, t: i64) -> ApiResult<()> {
         self.db.run(
             "DELETE FROM e2e_sessions WHERE channel_id IN (SELECT id FROM channels WHERE ttl > 0)
               AND created < ? - (SELECT ttl FROM channels WHERE id = e2e_sessions.channel_id) * 1000 - 2 * 86400000",
             params![t],
         )?;
-        self.db
-            .run("DELETE FROM e2e_slots WHERE ends < ?", params![t])?;
         let gone = t - crate::e2e::DEVICE_GONE;
         self.db.run(
             "DELETE FROM e2e_slots WHERE (user_id, device) IN

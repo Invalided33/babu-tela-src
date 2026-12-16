@@ -90,6 +90,7 @@ async fn call(
     params: HashMap<String, String>,
     mut req: Request,
 ) -> Result<Response> {
+    let writes = !matches!(req.method(), Method::Get | Method::Head);
     let is_json = req
         .headers()
         .get("content-type")
@@ -136,6 +137,7 @@ async fn call(
     // taken for one request at a time, like the earlier servers' lock.
     let out = {
         let mut st = hub.st.borrow_mut();
+        let before = st.db.written();
         if auth {
             match st.user_for_token(&token) {
                 Ok(0) => return json_error(401, "Sessão expirada. Entre novamente."),
@@ -143,8 +145,15 @@ async fn call(
                 Err(e) => return json_error(e.status, &e.msg),
             }
             q.token_hash = hash_token(&token);
+            // The account's rows for the day spent: what would write waits
+            // for the next day, and reading goes on.
+            if writes && st.over_budget(q.uid) {
+                return json_error(429, crate::state::OVER_BUDGET);
+            }
         }
         let out = handler(&mut st, &mut q);
+        let wrote = st.db.written() - before;
+        st.charge(q.uid, wrote);
         st.sweep_sometimes();
         out
     };

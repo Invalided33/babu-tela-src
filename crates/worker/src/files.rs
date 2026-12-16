@@ -65,7 +65,7 @@ pub const TICKET_HEADER: &str = "x-upload-ticket";
 
 /// The single-request upload of app 0.9.2 and earlier holds the whole file
 /// in memory, so it keeps its old cap. Today's app never uses it.
-const LEGACY_MAX: usize = 25 << 20;
+pub(crate) const LEGACY_MAX: usize = 25 << 20;
 
 /// What all the files together may take, unless ARMAZENAMENTO_GB says
 /// otherwise: R2's free 10 GB, so the files never cost anything by surprise.
@@ -295,6 +295,9 @@ pub async fn start(hub: &Hub, req: &mut Request) -> Result<Response> {
         if !st.hit(&format!("upload:{uid}"), 120, 60_000) {
             return json_error(429, "Muitos arquivos seguidos. Espere um pouco.");
         }
+        if st.over_budget(uid) {
+            return json_error(429, crate::state::OVER_BUDGET);
+        }
         if let Err(msg) = room_for(&st, size) {
             return json_error(507, &msg);
         }
@@ -302,6 +305,7 @@ pub async fn start(hub: &Hub, req: &mut Request) -> Result<Response> {
             Ok(p) => p,
             Err(e) => return json_error(e.status, &e.msg),
         };
+        let before = st.db.written();
         if let Err(e) = st.db.run(
             "INSERT INTO uploads(name, user_id, original, size, upload_id, created, done, used)
              VALUES(?, ?, ?, ?, '', ?, 0, 0)",
@@ -309,6 +313,8 @@ pub async fn start(hub: &Hub, req: &mut Request) -> Result<Response> {
         ) {
             return json_error(e.status, &e.msg);
         }
+        let wrote = st.db.written() - before;
+        st.charge(uid, wrote);
         (uid, pepper, bucket, part, parts, size)
     };
     let upload = if parts == 0 {
@@ -575,6 +581,9 @@ pub async fn upload(hub: &Hub, req: &mut Request) -> Result<Response> {
         if !st.hit(&format!("upload:{uid}"), 120, 60_000) {
             return json_error(429, "Muitos arquivos seguidos. Espere um pouco.");
         }
+        if st.over_budget(uid) {
+            return json_error(429, crate::state::OVER_BUDGET);
+        }
         uid
     };
     let Some(bucket) = bucket(&hub.env) else {
@@ -612,10 +621,11 @@ pub async fn upload(hub: &Hub, req: &mut Request) -> Result<Response> {
     }
     let size = data.len() as u64;
     {
-        let st = hub.st.borrow();
+        let mut st = hub.st.borrow_mut();
         if let Err(msg) = room_for(&st, size) {
             return json_error(507, &msg);
         }
+        let before = st.db.written();
         if let Err(e) = st.db.run(
             "INSERT INTO uploads(name, user_id, original, size, upload_id, created, done, used)
              VALUES(?, ?, ?, ?, '', ?, 0, 0)",
@@ -623,6 +633,8 @@ pub async fn upload(hub: &Hub, req: &mut Request) -> Result<Response> {
         ) {
             return json_error(e.status, &e.msg);
         }
+        let wrote = st.db.written() - before;
+        st.charge(uid, wrote);
     }
     if bucket
         .put(format!("uploads/{name}"), data)
